@@ -1,6 +1,6 @@
-// wang-websocket — RFC 6455 handshake accept key + frame encode/decode (hex payloads).
-
+// RFC 6455 bounded frame codec. Hex input/output is transport-independent.
 import baseenc;
+import utf8;
 
 pub class Frame {
     Ok: bool;
@@ -11,121 +11,220 @@ pub class Frame {
     Consumed: int64;
     Error: string;
 }
-
-fn HexVal(c: string) -> int64 {
-    if (c >= "0" && c <= "9") { return c.ToI64(); }
-    if (c == "a") { return 10; } if (c == "b") { return 11; }
-    if (c == "c") { return 12; } if (c == "d") { return 13; }
-    if (c == "e") { return 14; } if (c == "f") { return 15; }
-    if (c == "A") { return 10; } if (c == "B") { return 11; }
-    if (c == "C") { return 12; } if (c == "D") { return 13; }
-    if (c == "E") { return 14; } if (c == "F") { return 15; }
-    return 0;
+fn Failed(code: string) -> Frame {
+    return new Frame { Ok: false, Fin: false, Opcode: 0, Masked: false, PayloadHex: "", Consumed: 0, Error: code };
 }
-
-fn ByteHex(v: int64) -> string {
-    let digits: string = "0123456789abcdef";
-    return digits.Substr(((v / 16) % 16) as int32, 1) + digits.Substr((v % 16) as int32, 1);
+fn ValidOpcode(opcode: int64) -> bool {
+    return opcode == 0 || opcode == 1 || opcode == 2 || opcode == 8 || opcode == 9 || opcode == 10;
 }
-
-fn XorByte(a: int64, b: int64) -> int64 {
-    var aa: int64 = a;
-    var bb: int64 = b;
-    var x: int64 = 0;
-    var bit: int64 = 1;
-    var i: int64 = 0;
-    while (i < 8) {
-        if (aa % 2 != bb % 2) { x += bit; }
-        aa = aa / 2; bb = bb / 2; bit *= 2; i += 1;
-    }
-    return x;
-}
-
-fn XorHex(payloadHex: string, maskHex: string) -> string {
-    var out: string = "";
-    var i: int64 = 0;
-    let n: int64 = payloadHex.Len() / 2;
-    while (i < n) {
-        let p: int64 = HexVal(payloadHex.Substr((i * 2) as int32, 1)) * 16 + HexVal(payloadHex.Substr((i * 2 + 1) as int32, 1));
-        let k: int64 = i % 4;
-        let m: int64 = HexVal(maskHex.Substr((k * 2) as int32, 1)) * 16 + HexVal(maskHex.Substr((k * 2 + 1) as int32, 1));
-        out += ByteHex(XorByte(p, m));
+fn IsHex(input: string) -> bool {
+    var data = input.AsBytes();
+    if (data.Len() % 2 != 0) { return false; }
+    var i: int32 = 0;
+    while (i < data.Len()) {
+        var c = data[i];
+        if (!((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102))) { return false; }
         i += 1;
     }
-    return out;
+    return true;
 }
-
-// RFC 6455 §1.3 example key -> accept token.
+fn ToHex(data: bytes) -> string {
+    var digits = b"0123456789abcdef";
+    var result = Bytes.New(data.Len()*2);
+    var i: int32 = 0;
+    while (i < data.Len()) {
+        var b = data[i];
+        result[i*2] = digits[(b/16) as int32];
+        result[i*2+1] = digits[(b%16) as int32];
+        i += 1;
+    }
+    return result.AsString();
+}
+fn XorByte(a: int64, b: int64) -> int64 {
+    var aa = a; var bb = b;
+    var result: int64 = 0;
+    var bit: int64 = 1;
+    var i: int32 = 0;
+    while (i < 8) {
+        if (aa % 2 != bb % 2) { result += bit; }
+        aa = aa/2; bb = bb/2; bit *= 2; i += 1;
+    }
+    return result;
+}
+fn ValidClose(data: bytes) -> bool {
+    if (data.Len() == 0) { return true; }
+    if (data.Len() == 1) { return false; }
+    var code = data[0]*256 + data[1];
+    var allowed = (code >= 1000 && code <= 1014 && code != 1004 && code != 1005 && code != 1006) || (code >= 3000 && code <= 4999);
+    return allowed && utf8.first_error(data.Slice(2,data.Len())) < 0;
+}
+fn ValidPayload(fin: bool, opcode: int64, data: bytes) -> bool {
+    if (!ValidOpcode(opcode)) { return false; }
+    if (opcode >= 8 && (!fin || data.Len() > 125)) { return false; }
+    if (opcode == 8 && !ValidClose(data)) { return false; }
+    if (opcode == 1 && fin && utf8.first_error(data) >= 0) { return false; }
+    return true;
+}
+// Base64 key must decode to exactly 16 bytes. No nonce or random mask generation.
 pub fn AcceptKey(clientKey: string) -> string {
-    let combined: string = clientKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-    let rawHex: string = Crypto.Sha1(combined);
+    if (clientKey.Len() != 24) { return ""; }
+    var key = baseenc.base64(true).decode(clientKey);
+    if (!key.ok || key.data.Len() != 16) { return ""; }
+    var rawHex = Crypto.Sha1(clientKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
     return baseenc.base64(true).encode(Crypto.HexDecodeBytes(rawHex));
 }
-
-pub fn EncodeFrame(opcode: int64, payloadHex: string, masked: bool, maskHex: string) -> string {
-    var out: string = ByteHex(128 + opcode);
-    let len: int64 = payloadHex.Len() / 2;
-    var maskBit: int64 = 0;
+pub fn EncodeFragment(fin: bool, opcode: int64, payloadHex: string, masked: bool, maskHex: string) -> string {
+    if (!ValidOpcode(opcode) || payloadHex.Len() > 33554432 || !IsHex(payloadHex)) { return ""; }
+    if ((masked && (maskHex.Len() != 8 || !IsHex(maskHex))) || (!masked && maskHex != "")) { return ""; }
+    var payload = Crypto.HexDecodeBytes(payloadHex);
+    if (!ValidPayload(fin, opcode, payload)) { return ""; }
+    var n: int32 = payload.Len();
+    var header: int32 = 2;
+    if (n >= 126 && n <= 65535) { header += 2; }
+    if (n > 65535) { header += 8; }
+    if (masked) { header += 4; }
+    var result = Bytes.New(header+n);
+    var maskBit: int32 = 0;
     if (masked) { maskBit = 128; }
-    if (len < 126) { out += ByteHex(maskBit + len); }
-    else if (len <= 65535) {
-        out += ByteHex(maskBit + 126); out += ByteHex((len / 256) % 256) + ByteHex(len % 256);
+    result[0] = opcode as int32;
+    if (fin) { result[0] = (opcode + 128) as int32; }
+    var pos: int32 = 2;
+    if (n < 126) { result[1] = maskBit + n; }
+    else if (n <= 65535) {
+        result[1] = maskBit + 126; result[2] = n/256; result[3] = n%256; pos = 4;
     } else {
-        out += ByteHex(maskBit + 127);
-        var shift: int64 = 4294967296;
-        var i: int64 = 0;
-        while (i < 8) {
-            out += ByteHex((len / shift) % 256);
-            shift = shift / 256;
-            i += 1;
-        }
+        result[1] = maskBit + 127;
+        var remaining: int64 = n;
+        var i: int32 = 9;
+        while (i >= 2) { result[i] = (remaining % 256) as int32; remaining = remaining/256; i -= 1; }
+        pos = 10;
     }
+    var mask = Bytes.New(0);
     if (masked) {
-        out += maskHex;
-        return out + XorHex(payloadHex, maskHex);
-    }
-    return out + payloadHex;
-}
-
-fn ReadByte(hex: string, pos: int64) -> int64 {
-    if (pos + 2 > hex.Len()) { return -1; }
-    return HexVal(hex.Substr(pos as int32, 1)) * 16 + HexVal(hex.Substr((pos + 1) as int32, 1));
-}
-
-pub fn DecodeFrame(hex: string) -> Frame {
-    if (hex.Len() < 4) { return new Frame { Ok: false, Fin: false, Opcode: 0, Masked: false, PayloadHex: "", Consumed: 0, Error: "short_header" }; }
-    let b0: int64 = ReadByte(hex, 0);
-    let b1: int64 = ReadByte(hex, 2);
-    var pos: int64 = 4;
-    var len: int64 = b1 % 128;
-    if (len == 126) {
-        if (pos + 4 > hex.Len()) { return new Frame { Ok: false, Fin: false, Opcode: 0, Masked: false, PayloadHex: "", Consumed: 0, Error: "short_length" }; }
-        len = ReadByte(hex, pos) * 256 + ReadByte(hex, pos + 2);
+        mask = Crypto.HexDecodeBytes(maskHex);
+        var k: int32 = 0;
+        while (k < 4) { result[pos+k] = mask[k]; k += 1; }
         pos += 4;
-    } else if (len == 127) {
-        if (pos + 16 > hex.Len()) { return new Frame { Ok: false, Fin: false, Opcode: 0, Masked: false, PayloadHex: "", Consumed: 0, Error: "short_length" }; }
-        var big: int64 = 0;
-        var i: int64 = 0;
-        while (i < 8) { big = big * 256 + ReadByte(hex, pos + i * 2); i += 1; }
-        len = big;
-        pos += 16;
     }
-    let masked: bool = (b1 / 128) == 1;
-    var maskHex: string = "";
-    if (masked) {
-        if (pos + 8 > hex.Len()) { return new Frame { Ok: false, Fin: false, Opcode: 0, Masked: true, PayloadHex: "", Consumed: 0, Error: "short_mask" }; }
-        maskHex = hex.Substr(pos as int32, 8);
-        pos += 8;
+    var i: int32 = 0;
+    while (i < n) {
+        if (masked) { result[pos+i] = XorByte(payload[i],mask[i%4]) as int32; }
+        else { result[pos+i] = payload[i]; }
+        i += 1;
     }
-    if (pos + len * 2 > hex.Len()) { return new Frame { Ok: false, Fin: false, Opcode: 0, Masked: masked, PayloadHex: "", Consumed: 0, Error: "short_payload" }; }
-    var payload: string = hex.Substr(pos as int32, (len * 2) as int32);
-    if (masked) { payload = XorHex(payload, maskHex); }
-    return new Frame {
-        Ok: true, Fin: (b0 / 128) == 1, Opcode: b0 % 16, Masked: masked,
-        PayloadHex: payload, Consumed: pos + len * 2, Error: ""
-    };
+    return ToHex(result);
 }
+pub fn EncodeFrame(opcode: int64, payloadHex: string, masked: bool, maskHex: string) -> string {
+    return EncodeFragment(true,opcode,payloadHex,masked,maskHex);
+}
+// Consumed counts hex characters (not bytes); extra complete frames may follow.
+fn DecodeBounded(hex: string, limit: int32, enforceMask: bool, wantMask: bool) -> Frame {
+    if (limit < 0 || limit > 16777216) { return Failed("invalid_limit"); }
+    if (hex.Len() < 4) { return Failed("short_header"); }
+    if (hex.Len() > 33554460) { return Failed("input_limit"); }
+    if (!IsHex(hex)) { return Failed("invalid_hex"); }
+    var data = Crypto.HexDecodeBytes(hex);
+    var b0 = data[0]; var b1 = data[1];
+    var fin = b0 >= 128;
+    var opcode = b0 % 16;
+    if ((b0/16)%8 != 0) { return Failed("reserved_bits"); }
+    if (!ValidOpcode(opcode)) { return Failed("opcode"); }
+    var masked = b1 >= 128;
+    if (enforceMask && masked != wantMask) { return Failed("mask_direction"); }
+    var length: int64 = b1 % 128;
+    if (opcode >= 8 && (!fin || length > 125)) { return Failed("control_frame"); }
+    var pos: int32 = 2;
+    if (length == 126) {
+        if (data.Len() < 4) { return Failed("short_length"); }
+        length = data[2]*256+data[3]; pos = 4;
+        if (length < 126) { return Failed("noncanonical_length"); }
+    } else if (length == 127) {
+        if (data.Len() < 10) { return Failed("short_length"); }
+        if (data[2] >= 128) { return Failed("length_high_bit"); }
+        length = 0;
+        while (pos < 10) {
+            if (length > limit/256) { return Failed("payload_limit"); }
+            length = length*256+data[pos];
+            if (length > limit) { return Failed("payload_limit"); }
+            pos += 1;
+        }
+        if (length <= 65535) { return Failed("noncanonical_length"); }
+    }
+    if (length > limit) { return Failed("payload_limit"); }
+    var mask = Bytes.New(0);
+    if (masked) {
+        if (data.Len()-pos < 4) { return Failed("short_mask"); }
+        mask = data.Slice(pos,pos+4); pos += 4;
+    }
+    if (length > data.Len()-pos) { return Failed("short_payload"); }
+    var payload = data.Slice(pos,pos+length as int32);
+    if (masked) {
+        var i: int32 = 0;
+        while (i < payload.Len()) { payload[i] = XorByte(payload[i],mask[i%4]) as int32; i += 1; }
+    }
+    if (!ValidPayload(fin,opcode,payload)) { return Failed("invalid_payload"); }
+    return new Frame { Ok: true, Fin: fin, Opcode: opcode, Masked: masked, PayloadHex: ToHex(payload), Consumed: (pos+length)*2, Error: "" };
+}
+pub fn DecodeFrame(hex: string) -> Frame {
+    return DecodeBounded(hex,16777216,false,false);
+}
+// Receiving clients require unmasked frames; receiving servers require masked frames.
+pub fn DecodeFrameForPeer(hex: string, expectMasked: bool, limit: int32) -> Frame {
+    return DecodeBounded(hex,limit,true,expectMasked);
+}
+pub fn PingFrame(payloadHex: string) -> string { return EncodeFrame(9,payloadHex,false,""); }
+pub fn PongFrame(payloadHex: string) -> string { return EncodeFrame(10,payloadHex,false,""); }
+pub fn CloseFrame() -> string { return EncodeFrame(8,"",false,""); }
 
-pub fn PingFrame(payloadHex: string) -> string { return EncodeFrame(9, payloadHex, false, ""); }
-pub fn PongFrame(payloadHex: string) -> string { return EncodeFrame(10, payloadHex, false, ""); }
-pub fn CloseFrame() -> string { return EncodeFrame(8, "", false, ""); }
+pub class MessageDecoder {
+    ExpectMasked: bool;
+    Buffer: bytes;
+    Used: int32;
+    Opcode: int64;
+    Failed: bool;
+}
+pub class MessagePart {
+    Ok: bool;
+    Complete: bool;
+    Opcode: int64;
+    PayloadHex: string;
+    Error: string;
+}
+pub fn NewMessageDecoder(expectMasked: bool, limit: int32) -> MessageDecoder {
+    if (limit < 0 || limit > 16777216) { return new MessageDecoder { ExpectMasked: expectMasked, Buffer: Bytes.New(0), Used: 0, Opcode: 0, Failed: true }; }
+    return new MessageDecoder { ExpectMasked: expectMasked, Buffer: Bytes.New(limit), Used: 0, Opcode: 0, Failed: false };
+}
+fn PartError(decoder: MessageDecoder, code: string) -> MessagePart {
+    decoder.Failed = true;
+    decoder.Used = 0; decoder.Opcode = 0;
+    return new MessagePart { Ok: false, Complete: false, Opcode: 0, PayloadHex: "", Error: code };
+}
+// Supply one complete frame at a time. Protocol violations poison the decoder.
+// Control frames are delivered without altering the active fragmented message.
+pub fn DecodeMessagePart(decoder: MessageDecoder, hex: string) -> MessagePart {
+    if (decoder.Failed) { return PartError(decoder,"decoder_failed"); }
+    // Control payload allowance is independent of the message cap.
+    var limit = decoder.Buffer.Len();
+    if (limit < 125) { limit = 125; }
+    var frame = DecodeFrameForPeer(hex,decoder.ExpectMasked,limit);
+    if (!frame.Ok) { return PartError(decoder,frame.Error); }
+    if (frame.Consumed != hex.Len()) { return PartError(decoder,"trailing_frame_data"); }
+    if (frame.Opcode >= 8) {
+        if (frame.Opcode == 8) { decoder.Failed = true; decoder.Used = 0; decoder.Opcode = 0; }
+        return new MessagePart { Ok: true, Complete: true, Opcode: frame.Opcode, PayloadHex: frame.PayloadHex, Error: "" };
+    }
+    if (frame.Opcode == 0 && decoder.Opcode == 0) { return PartError(decoder,"unexpected_continuation"); }
+    if (frame.Opcode != 0 && decoder.Opcode != 0) { return PartError(decoder,"interleaved_data_frame"); }
+    var data = Crypto.HexDecodeBytes(frame.PayloadHex);
+    if (data.Len() > decoder.Buffer.Len()-decoder.Used) { return PartError(decoder,"message_limit"); }
+    if (decoder.Opcode == 0) { decoder.Opcode = frame.Opcode; }
+    var i: int32 = 0;
+    while (i < data.Len()) { decoder.Buffer[decoder.Used+i] = data[i]; i += 1; }
+    decoder.Used += data.Len();
+    if (!frame.Fin) { return new MessagePart { Ok: true, Complete: false, Opcode: decoder.Opcode, PayloadHex: "", Error: "" }; }
+    var message = decoder.Buffer.Slice(0,decoder.Used);
+    if (decoder.Opcode == 1 && utf8.first_error(message) >= 0) { return PartError(decoder,"invalid_text_utf8"); }
+    var opcode = decoder.Opcode;
+    decoder.Opcode = 0; decoder.Used = 0;
+    return new MessagePart { Ok: true, Complete: true, Opcode: opcode, PayloadHex: ToHex(message), Error: "" };
+}
