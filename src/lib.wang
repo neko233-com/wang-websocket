@@ -377,3 +377,201 @@ pub fn NewMessageDecoder(expectMasked: bool, limit: int32) -> MessageDecoder {
 pub fn DecodeMessagePart(decoder: MessageDecoder, hex: string) -> MessagePart {
     return decoder.Part(hex);
 }
+
+// Optional trusted-loopback socket lane. No implicit random generation, TLS,
+// redirect, credentials outside loopback, or automatic control response.
+pub class SocketOpenResult { Ok:bool; Error:string; Connection:SocketConnection; }
+pub class SocketSendResult { Ok:bool; UnknownOutcome:bool; Error:string; }
+pub class SocketEvent { Ok:bool; Code:string; Complete:bool; Opcode:int64; Payload:bytes; }
+class SocketIoRead { Ok:bool; Code:string; Data:bytes; }
+class SocketHead { Ok:bool; Code:string; Text:string; }
+class SocketPollState {
+    Data:bytes;
+    fn Wait(interest:int32,deadline:int64,token:CancellationToken) -> bool {
+        self.Data[8]=interest;
+        while (!token.IsCancelled()&&Time.NowUs()<deadline) {
+            const remain=deadline-Time.NowUs(); if (remain<=0) { return false; }
+            const wait=Math.Imin(20,(remain+999)/1000) as int32;
+            const ready=Net.TcpPoll(self.Data,0,1,wait);
+            if (ready<0) { return false; }
+            if (ready>0) { const mask=self.Data[12]; if (mask>=4&&(mask%(interest*2))<interest) { return false; } return !token.IsCancelled()&&Time.NowUs()<deadline; }
+        }
+        return false;
+    }
+}
+fn NewSocketPoll(socket:int64) -> SocketPollState {
+    const data=Bytes.New(16); var id=socket; if (id<0) { id=0; } for i in 0..8 { data[i]=(id%256) as int32; id=id/256; } return new SocketPollState { Data:data };
+}
+fn SocketError(deadline:int64,token:CancellationToken,fallback:string) -> string {
+    if (token.IsCancelled()) { return "cancelled"; } if (Time.NowUs()>=deadline) { return "timeout"; } return fallback;
+}
+fn SocketReadFailure(code:string) -> SocketIoRead { return new SocketIoRead { Ok:false, Code:code, Data:Bytes.New(0) }; }
+fn SocketReadExact(socket:int64,poll:SocketPollState,length:int32,deadline:int64,token:CancellationToken) -> SocketIoRead {
+    const data=Bytes.New(length); var offset:int32=0;
+    while (offset<length&&!token.IsCancelled()&&Time.NowUs()<deadline) {
+        const count=Net.TryTcpRecvInto(socket,data,offset,length-offset);
+        if (count==-1) { if (!poll.Wait(1,deadline,token)) { return SocketReadFailure(SocketError(deadline,token,"receive_failed")); } continue; }
+        if (count==0) { return SocketReadFailure("peer_closed"); } if (count<0) { return SocketReadFailure("receive_failed"); }
+        offset+=count;
+    }
+    if (offset!=length||token.IsCancelled()||Time.NowUs()>=deadline) { const code=SocketError(deadline,token,"receive_failed"); if (offset>0&&code=="timeout") { return SocketReadFailure("partial_timeout"); } return SocketReadFailure(code); }
+    return new SocketIoRead { Ok:true, Code:"", Data:data };
+}
+fn SocketSendBytes(socket:int64,poll:SocketPollState,data:bytes,deadline:int64,token:CancellationToken) -> bool {
+    var offset:int32=0; while (offset<data.Len()&&!token.IsCancelled()&&Time.NowUs()<deadline) {
+        const count=Net.TryTcpSendWindow(socket,data,offset,data.Len()-offset);
+        if (count==-1) { if (!poll.Wait(2,deadline,token)) { return false; } continue; }
+        if (count<=0) { return false; } offset+=count as int32;
+    }
+    return offset==data.Len()&&!token.IsCancelled()&&Time.NowUs()<deadline;
+}
+fn SocketReadHead(socket:int64,poll:SocketPollState,deadline:int64) -> SocketHead {
+    const token=Cancel.Token(); const data=Bytes.New(16384); var used:int32=0;
+    while (used<data.Len()&&Time.NowUs()<deadline) {
+        const count=Net.TryTcpRecvInto(socket,data,used,1);
+        if (count==-1) { if (!poll.Wait(1,deadline,token)) { break; } continue; }
+        if (count!=1) { break; }
+        const byte=data[used]; if ((byte<32&&byte!=9&&byte!=13&&byte!=10)||byte>126) { return new SocketHead { Ok:false, Code:"invalid_upgrade_bytes", Text:"" }; }
+        used+=1;
+        if (used>=4&&data[used-4]==13&&data[used-3]==10&&data[used-2]==13&&data[used-1]==10) {
+            if (Time.NowUs()>=deadline) { break; }
+            return new SocketHead { Ok:true, Code:"", Text:data.Slice(0,used).AsString() };
+        }
+    }
+    return new SocketHead { Ok:false, Code:SocketError(deadline,token,"upgrade_header_failed"), Text:"" };
+}
+fn ValidLoopback(address:string) -> bool {
+    if (!address.StartsWith("127.0.0.1:")||address.AsBytes().Len()<11||address.AsBytes().Len()>15) { return false; }
+    const raw=address.AsBytes(); if (raw[10]==48) { return false; }
+    var port:int32=0; for i in 10..raw.Len() { if (raw[i]<48||raw[i]>57) { return false; } port=port*10+raw[i]-48; }
+    return port>=1&&port<=65535;
+}
+fn ValidBearer(value:string) -> bool {
+    const data=value.AsBytes(); if (data.Len()!=64) { return false; } for i in 0..64 { const c=data[i]; if (!((c>=48&&c<=57)||(c>=97&&c<=102))) { return false; } } return true;
+}
+fn FixedDigestMatch(actual:string,expected:string) -> bool {
+    const a=actual.AsBytes(); const b=expected.AsBytes(); if (a.Len()!=64||b.Len()!=64) { return false; }
+    var different:int32=0; for i in 0..64 { if (a[i]!=b[i]) { different+=1; } } return different==0;
+}
+fn SocketPolicy(target:string,host:string,origin:string,protocol:string,limit:int32,timeoutMs:int32) -> bool {
+    return ValidTarget(target)&&ValidHost(host)&&(origin==""||ValidOrigin(origin))&&(protocol==""||IsToken(protocol))&&limit>=1&&limit<=1048576&&timeoutMs>=1&&timeoutMs<=60000;
+}
+fn NewSocketConnection(socket:int64,clientSide:bool,limit:int32) -> SocketConnection {
+    return new SocketConnection { Socket:socket, ClientSide:clientSide, Limit:limit, Poll:NewSocketPoll(socket), Closed:socket<=0, SentClose:false, ReceivedClose:false, FragmentOpcode:0, FragmentDeadline:0, Fragments:0, Used:0, Buffer:Bytes.New(0) };
+}
+fn SocketOpenFailure(code:string) -> SocketOpenResult { return new SocketOpenResult { Ok:false, Error:code, Connection:NewSocketConnection(-1,false,0) }; }
+fn SocketSendFailure(code:string,unknown:bool) -> SocketSendResult { return new SocketSendResult { Ok:false, UnknownOutcome:unknown, Error:code }; }
+fn SocketEmptyEvent(ok:bool,code:string,opcode:int64) -> SocketEvent { return new SocketEvent { Ok:ok, Code:code, Complete:false, Opcode:opcode, Payload:Bytes.New(0) }; }
+
+// @api Connect to an explicit local endpoint with verified bounded HTTP upgrade and optional bearer. | 连接明确本机端点，执行有界升级校验及可选 bearer。
+pub fn ConnectLocalClient(address:string,target:string,host:string,origin:string,protocol:string,clientKey:string,bearerToken:string,limit:int32,timeoutMs:int32) -> SocketOpenResult {
+    if (!ValidLoopback(address)||!SocketPolicy(target,host,origin,protocol,limit,timeoutMs)||AcceptKey(clientKey)==""||(bearerToken!=""&&!ValidBearer(bearerToken))) { return SocketOpenFailure("invalid_local_policy"); }
+    var request="GET "+target+" HTTP/1.1\r\nHost: "+host+"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: "+clientKey+"\r\n";
+    if (origin!="") { request+="Origin: "+origin+"\r\n"; } if (protocol!="") { request+="Sec-WebSocket-Protocol: "+protocol+"\r\n"; } if (bearerToken!="") { request+="Authorization: Bearer "+bearerToken+"\r\n"; } request+="\r\n";
+    if (request.AsBytes().Len()>16384) { return SocketOpenFailure("upgrade_header_limit"); }
+    const deadline=Time.NowUs()+(timeoutMs as int64)*1000; const socket=Net.TryTcpOpen(address,timeoutMs);
+    if (socket<=0) { return SocketOpenFailure(SocketError(deadline,Cancel.Token(),"connect_failed")); }
+    Net.TcpSetNonblocking(socket,true); const poll=NewSocketPoll(socket);
+    if (!SocketSendBytes(socket,poll,request.AsBytes(),deadline,Cancel.Token())) { Net.Close(socket); return SocketOpenFailure(SocketError(deadline,Cancel.Token(),"upgrade_send_failed")); }
+    const head=SocketReadHead(socket,poll,deadline); if (!head.Ok) { Net.Close(socket); return SocketOpenFailure(head.Code); }
+    const result=ValidateUpgradeResponse(head.Text,clientKey,protocol);
+    if (!result.Ok||Time.NowUs()>=deadline) { Net.Close(socket); return SocketOpenFailure(SocketError(deadline,Cancel.Token(),"upgrade_rejected")); }
+    return new SocketOpenResult { Ok:true, Error:"", Connection:NewSocketConnection(socket,true,limit) };
+}
+// @api Transfer an accepted loopback socket to a verified policy-controlled server upgrade; optional expected bearer digest. | 接管已接受本机套接字，执行策略校验及可选 bearer 摘要验证升级。
+pub fn AcceptLocalServer(socket:int64,target:string,host:string,origin:string,protocol:string,expectedBearerDigest:string,limit:int32,timeoutMs:int32) -> SocketOpenResult {
+    if (socket<=0) { return SocketOpenFailure("invalid_socket"); }
+    if (!SocketPolicy(target,host,origin,protocol,limit,timeoutMs)||(expectedBearerDigest!=""&&!ValidBearer(expectedBearerDigest))||!ValidLoopback(Net.LocalAddr(socket))||!ValidLoopback(Net.PeerAddr(socket))) { Net.Close(socket); return SocketOpenFailure("invalid_local_policy"); }
+    const deadline=Time.NowUs()+(timeoutMs as int64)*1000; Net.TcpSetNonblocking(socket,true); const poll=NewSocketPoll(socket);
+    const head=SocketReadHead(socket,poll,deadline); if (!head.Ok) { Net.Close(socket); return SocketOpenFailure(head.Code); }
+    const result=ValidateUpgradeRequest(head.Text,target,host,origin,protocol); if (!result.Ok) { Net.Close(socket); return SocketOpenFailure("upgrade_rejected"); }
+    const parsed=ReadUpgradeHead(head.Text); const headers=parsed.Headers;
+    if (expectedBearerDigest=="") { if (headers.Has("authorization")) { Net.Close(socket); return SocketOpenFailure("authentication_failed"); } }
+    else {
+        if (!headers.Has("authorization")) { Net.Close(socket); return SocketOpenFailure("authentication_failed"); }
+        const auth=headers.Get("authorization");
+        if (!auth.StartsWith("Bearer ")||auth.Len()!=71) { Net.Close(socket); return SocketOpenFailure("authentication_failed"); }
+        const token=auth.Substr(7,64); if (!ValidBearer(token)||!FixedDigestMatch(Crypto.Sha256Hex(token),expectedBearerDigest)) { Net.Close(socket); return SocketOpenFailure("authentication_failed"); }
+    }
+    if (!SocketSendBytes(socket,poll,result.Response.AsBytes(),deadline,Cancel.Token())) { Net.Close(socket); return SocketOpenFailure(SocketError(deadline,Cancel.Token(),"upgrade_send_failed")); }
+    return new SocketOpenResult { Ok:true, Error:"", Connection:NewSocketConnection(socket,false,limit) };
+}
+
+pub class SocketConnection {
+    Socket:int64; ClientSide:bool; Limit:int32; Poll:SocketPollState; Closed:bool; SentClose:bool; ReceivedClose:bool;
+    FragmentOpcode:int64; FragmentDeadline:int64; Fragments:int32; Used:int32; Buffer:bytes;
+    // @api Inspect owner closed state. | 查看连接所有者是否已关闭。
+    pub fn IsClosed() -> bool { return self.Closed; }
+    // @api Close the owned transport explicitly and clear fragment state. | 显式关闭自有传输并清空分片状态。
+    pub fn Close() -> void {
+        if (!self.Closed) { Net.Close(self.Socket); self.Socket=-1; self.Closed=true; }
+        self.FragmentOpcode=0; self.FragmentDeadline=0; self.Fragments=0; self.Used=0; self.Buffer=Bytes.New(0);
+    }
+    fn ReceiveFailure(code:string) -> SocketEvent { self.Close(); return SocketEmptyEvent(false,code,0); }
+    // @api Send one bounded complete text or binary message with role-correct caller mask. | 发送有界完整文本或二进制消息，使用角色正确的调用方掩码。
+    pub fn SendMessage(opcode:int64,payload:bytes,maskHex:string,timeoutMs:int32) -> SocketSendResult {
+        if (opcode!=1&&opcode!=2) { return SocketSendFailure("invalid_opcode",false); }
+        return self.Send(opcode,payload,maskHex,timeoutMs);
+    }
+    // @api Send an explicit ping, pong or close control frame. | 显式发送 ping、pong 或 close 控制帧。
+    pub fn SendControl(opcode:int64,payload:bytes,maskHex:string,timeoutMs:int32) -> SocketSendResult {
+        if (opcode!=8&&opcode!=9&&opcode!=10) { return SocketSendFailure("invalid_opcode",false); }
+        return self.Send(opcode,payload,maskHex,timeoutMs);
+    }
+    fn Send(opcode:int64,payload:bytes,maskHex:string,timeoutMs:int32) -> SocketSendResult {
+        if (self.Closed) { return SocketSendFailure("connection_closed",false); }
+        if (self.SentClose||(self.ReceivedClose&&opcode!=8)) { return SocketSendFailure("closing",false); }
+        if (timeoutMs<1||timeoutMs>60000||(opcode<8&&payload.Len()>self.Limit)||!ValidPayload(true,opcode,payload)||(self.ClientSide&&(maskHex.Len()!=8||!IsHex(maskHex)))||(!self.ClientSide&&maskHex!="")) { return SocketSendFailure("invalid_frame",false); }
+        const masked=self.ClientSide; const length=payload.Len(); var size:int32=2;
+        if (length>=126&&length<=65535) { size+=2; } else if (length>65535) { size+=8; } if (masked) { size+=4; }
+        const header=Bytes.New(size); header[0]=(opcode+128) as int32; var maskBit:int32=0; if (masked) { maskBit=128; }
+        var pos:int32=2; if (length<126) { header[1]=maskBit+length; }
+        else if (length<=65535) { header[1]=maskBit+126; header[2]=length/256; header[3]=length%256; pos=4; }
+        else { header[1]=maskBit+127; var rest:int64=length; for i in 0..8 { header[9-i]=(rest%256) as int32; rest=rest/256; } pos=10; }
+        var body=payload;
+        if (masked) { const mask=Crypto.HexDecodeBytes(maskHex); for i in 0..4 { header[pos+i]=mask[i]; } body=Bytes.New(length); for i in 0..length { body[i]=XorByte(payload[i],mask[i%4]) as int32; } }
+        const deadline=Time.NowUs()+(timeoutMs as int64)*1000; const token=Cancel.Token();
+        if (!SocketSendBytes(self.Socket,self.Poll,header,deadline,token)||!SocketSendBytes(self.Socket,self.Poll,body,deadline,token)) { const code=SocketError(deadline,token,"send_failed"); self.Close(); return SocketSendFailure(code,true); }
+        if (opcode==8) { self.SentClose=true; if (self.ReceivedClose) { self.Close(); } }
+        return new SocketSendResult { Ok:true, UnknownOutcome:false, Error:"" };
+    }
+    // @api Receive one bounded frame event or complete reassembled message. | 接收一个有界帧事件或完整重组消息。
+    pub fn Receive(timeoutMs:int32) -> SocketEvent { return self.ReceiveWithCancellation(timeoutMs,Cancel.Token()); }
+    // @api Receive with cancellation and immutable fragmented message deadline. | 支持取消及不可延长分片消息期限的接收。
+    pub fn ReceiveWithCancellation(timeoutMs:int32,token:CancellationToken) -> SocketEvent {
+        if (self.Closed) { return SocketEmptyEvent(false,"connection_closed",0); }
+        if (self.ReceivedClose) { return SocketEmptyEvent(false,"closing",0); }
+        if (timeoutMs<1||timeoutMs>60000) { return SocketEmptyEvent(false,"invalid_timeout",0); }
+        var deadline=Time.NowUs()+(timeoutMs as int64)*1000;
+        if (self.FragmentOpcode!=0) { deadline=Math.Imin(deadline,self.FragmentDeadline); }
+        const first=SocketReadExact(self.Socket,self.Poll,1,deadline,token);
+        if (!first.Ok) { if (first.Code=="timeout"&&self.FragmentOpcode==0&&!self.SentClose) { return SocketEmptyEvent(true,"idle",0); } return self.ReceiveFailure(first.Code); }
+        const second=SocketReadExact(self.Socket,self.Poll,1,deadline,token); if (!second.Ok) { return self.ReceiveFailure(second.Code); }
+        const b0=first.Data[0]; const b1=second.Data[0]; const fin=b0>=128; const opcode=b0%16; const masked=b1>=128;
+        if ((b0/16)%8!=0||!ValidOpcode(opcode)||masked==self.ClientSide) { return self.ReceiveFailure("invalid_frame_header"); }
+        if (opcode<8&&self.SentClose) { return self.ReceiveFailure("data_after_close"); }
+        if ((opcode==0&&self.FragmentOpcode==0)||(opcode>0&&opcode<8&&self.FragmentOpcode!=0)) { return self.ReceiveFailure("fragment_sequence"); }
+        var length:int64=b1%128; var cap:int64=self.Limit-self.Used;
+        if (opcode>=8) { if (!fin||length>125) { return self.ReceiveFailure("invalid_control_frame"); } cap=125; }
+        if (length==126) { const ext=SocketReadExact(self.Socket,self.Poll,2,deadline,token); if (!ext.Ok) { return self.ReceiveFailure(ext.Code); } length=ext.Data[0]*256+ext.Data[1]; if (length<126) { return self.ReceiveFailure("noncanonical_length"); } }
+        else if (length==127) { const ext=SocketReadExact(self.Socket,self.Poll,8,deadline,token); if (!ext.Ok) { return self.ReceiveFailure(ext.Code); } if (ext.Data[0]>=128) { return self.ReceiveFailure("length_high_bit"); } length=0; for i in 0..8 { if (length>cap/256) { return self.ReceiveFailure("message_limit"); } length=length*256+ext.Data[i]; if (length>cap) { return self.ReceiveFailure("message_limit"); } } if (length<=65535) { return self.ReceiveFailure("noncanonical_length"); } }
+        if (length>cap) { return self.ReceiveFailure("message_limit"); }
+        var mask=Bytes.New(0); if (masked) { const readMask=SocketReadExact(self.Socket,self.Poll,4,deadline,token); if (!readMask.Ok) { return self.ReceiveFailure(readMask.Code); } mask=readMask.Data; }
+        const part=SocketReadExact(self.Socket,self.Poll,length as int32,deadline,token); if (!part.Ok) { return self.ReceiveFailure(part.Code); }
+        const payload=part.Data; if (masked) { for i in 0..payload.Len() { payload[i]=XorByte(payload[i],mask[i%4]) as int32; } }
+        if (!ValidPayload(fin,opcode,payload)) { return self.ReceiveFailure("invalid_payload"); }
+        if (token.IsCancelled()||Time.NowUs()>=deadline) { return self.ReceiveFailure(SocketError(deadline,token,"timeout")); }
+        if (opcode>=8) { var code="ping"; if (opcode==10) { code="pong"; } if (opcode==8) { code="close"; self.ReceivedClose=true; self.FragmentOpcode=0; self.Used=0; self.Buffer=Bytes.New(0); if (self.SentClose) { self.Close(); } } return new SocketEvent { Ok:true, Code:code, Complete:true, Opcode:opcode, Payload:payload }; }
+        if (fin&&self.FragmentOpcode==0) { return new SocketEvent { Ok:true, Code:"message", Complete:true, Opcode:opcode, Payload:payload }; }
+        if (self.FragmentOpcode==0) { self.FragmentOpcode=opcode; self.FragmentDeadline=deadline; self.Buffer=Bytes.New(self.Limit); self.Used=0; self.Fragments=0; }
+        self.Fragments+=1; if (self.Fragments>1024) { return self.ReceiveFailure("fragment_limit"); }
+        for i in 0..payload.Len() { self.Buffer[self.Used+i]=payload[i]; } self.Used+=payload.Len();
+        if (token.IsCancelled()||Time.NowUs()>=deadline) { return self.ReceiveFailure(SocketError(deadline,token,"timeout")); }
+        if (!fin) { return SocketEmptyEvent(true,"fragment",self.FragmentOpcode); }
+        const message=self.Buffer.Slice(0,self.Used); const kind=self.FragmentOpcode;
+        if (kind==1&&!utf8.valid(message)) { return self.ReceiveFailure("invalid_text_utf8"); }
+        if (token.IsCancelled()||Time.NowUs()>=deadline) { return self.ReceiveFailure(SocketError(deadline,token,"timeout")); }
+        self.FragmentOpcode=0; self.FragmentDeadline=0; self.Fragments=0; self.Used=0; self.Buffer=Bytes.New(0);
+        return new SocketEvent { Ok:true, Code:"message", Complete:true, Opcode:kind, Payload:message };
+    }
+}

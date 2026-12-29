@@ -1,0 +1,11 @@
+import "../src/Lib.wang" as Ws;
+@Test
+fn LocalSocketPolicyRejectsBeforeDispatch() {
+    const key="dGhlIHNhbXBsZSBub25jZQ==";
+    const refused=Ws.ConnectLocalClient("127.0.0.2:80","/","fixture.local","","",key,"",1024,100);
+    Assert(!refused.Ok); AssertEq(refused.Error,"invalid_local_policy"); Assert(refused.Connection.IsClosed());
+    const bad=Ws.ConnectLocalClient("127.0.0.1:01","/","fixture.local","","",key,"",1024,100); Assert(!bad.Ok);
+    const noSocket=Ws.AcceptLocalServer(-1,"/","fixture.local","","","",1024,100); Assert(!noSocket.Ok); Assert(noSocket.Connection.IsClosed());
+    const listener=Net.TcpListen("127.0.0.1:0"); const socket=Net.TcpConnect(Net.LocalAddr(listener)); const peer=Net.TcpAccept(listener); Net.SetTimeout(socket,1000);
+    const transferred=Ws.AcceptLocalServer(peer,"/","fixture.local","","","invalid",1024,100); Assert(!transferred.Ok); AssertEq(transferred.Error,"invalid_local_policy"); AssertEq(Net.TcpRecv(socket,1024),""); Net.Close(socket); Net.Close(listener);
+}

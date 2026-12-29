@@ -1,0 +1,33 @@
+import "../src/Lib.wang" as Ws;
+fn main() {
+    const args=Os.Args(); AssertEq(args.Len(),9);
+    const mode=args[0]; const address=args[1]; const bearer=args[3]; const key=args[4]; const maskA=args[5]; const maskB=args[6]; const maskC=args[7]; const host=args[8];
+    if (mode.StartsWith("server")) {
+        const listener=Net.TcpListen(address); Io.Println("READY"); const socket=Net.TcpAccept(listener); Net.Close(listener);
+        const opened=Ws.AcceptLocalServer(socket,"/game",host,"https://fixture.example","game.v1",Crypto.Sha256Hex(bearer),4096,3000);
+        if (mode=="server_bad_auth"||mode=="server_bad_upgrade") { Assert(!opened.Ok); if (mode=="server_bad_auth") { AssertEq(opened.Error,"authentication_failed"); } else { AssertEq(opened.Error,"upgrade_rejected"); } Assert(opened.Connection.IsClosed()); return; }
+        Assert(opened.Ok); const ws=opened.Connection;
+        if (mode=="server_bad_length"||mode=="server_overcap") { const event=ws.Receive(1000); Assert(!event.Ok); if (mode=="server_bad_length") { AssertEq(event.Code,"noncanonical_length"); } else { AssertEq(event.Code,"message_limit"); } Assert(ws.IsClosed()); return; }
+        if (mode=="server_bad_mask") { const event=ws.Receive(1000); Assert(!event.Ok); AssertEq(event.Code,"invalid_frame_header"); Assert(ws.IsClosed()); return; }
+        if (mode=="server_partial") { const event=ws.Receive(100); Assert(!event.Ok); Assert(ws.IsClosed()); return; }
+        if (mode=="server_cancel") { const event=ws.ReceiveWithCancellation(2000,Cancel.WithTimeout(50)); Assert(!event.Ok); AssertEq(event.Code,"cancelled"); Assert(ws.IsClosed()); return; }
+        if (mode=="server_fragment_deadline") { const first=ws.Receive(300); Assert(first.Ok&&!first.Complete); AssertEq(first.Code,"fragment"); const second=ws.Receive(3000); Assert(!second.Ok); AssertEq(second.Code,"timeout"); Assert(ws.IsClosed()); return; }
+        AssertEq(mode,"server_good");
+        const first=ws.Receive(3000); Assert(first.Ok&&!first.Complete); AssertEq(first.Code,"fragment"); AssertEq(first.Opcode,2);
+        const ping=ws.Receive(3000); Assert(ping.Ok&&ping.Complete); AssertEq(ping.Code,"ping"); AssertEq(Crypto.HexEncode(ping.Payload),"beef"); Assert(ws.SendControl(10,ping.Payload,"",1000).Ok);
+        const message=ws.Receive(3000); Assert(message.Ok&&message.Complete); AssertEq(message.Opcode,2); AssertEq(Crypto.HexEncode(message.Payload),"00ff807f"); Assert(ws.SendMessage(2,message.Payload,"",1000).Ok);
+        const textFirst=ws.Receive(3000); Assert(textFirst.Ok&&!textFirst.Complete); AssertEq(textFirst.Opcode,1);
+        const text=ws.Receive(3000); Assert(text.Ok&&text.Complete); AssertEq(Crypto.HexEncode(text.Payload),"f09f8c80");
+        const idle=ws.Receive(50); Assert(idle.Ok&&!idle.Complete); AssertEq(idle.Code,"idle"); Assert(!ws.IsClosed()); Assert(ws.SendMessage(1,text.Payload,"",1000).Ok);
+        const close=ws.Receive(3000); Assert(close.Ok&&close.Complete); AssertEq(close.Code,"close"); AssertEq(Crypto.HexEncode(close.Payload),"03e8"); Assert(!ws.IsClosed()); Assert(!ws.SendMessage(2,Bytes.New(0),"",1000).Ok); Assert(ws.SendControl(8,close.Payload,"",1000).Ok); Assert(ws.IsClosed());
+        Io.Println("Verified server binary fragmented control lifecycle"); return;
+    }
+    const opened=Ws.ConnectLocalClient(address,"/game",host,"https://fixture.example","game.v1",key,bearer,4096,3000);
+    if (mode=="client_bad_accept") { Assert(!opened.Ok); AssertEq(opened.Error,"upgrade_rejected"); Assert(opened.Connection.IsClosed()); return; }
+    AssertEq(mode,"client_good"); Assert(opened.Ok); const ws=opened.Connection;
+    const message=ws.Receive(3000); Assert(message.Ok&&message.Complete); AssertEq(message.Opcode,2); AssertEq(message.Payload.Len(),130); AssertEq(message.Payload[0],255); AssertEq(message.Payload[129],128);
+    const invalid=ws.SendMessage(2,message.Payload,"",1000); Assert(!invalid.Ok&&!invalid.UnknownOutcome); Assert(!ws.IsClosed()); Assert(ws.SendMessage(2,message.Payload,maskA,3000).Ok);
+    const ping=ws.Receive(3000); AssertEq(ping.Code,"ping"); AssertEq(ping.Payload.AsString(),"p"); Assert(ws.SendControl(10,ping.Payload,maskB,1000).Ok);
+    const closeData=Crypto.HexDecodeBytes("03e8"); Assert(ws.SendControl(8,closeData,maskC,1000).Ok); Assert(!ws.IsClosed()); const close=ws.Receive(3000); AssertEq(close.Code,"close"); Assert(ws.IsClosed());
+    Io.Println("Verified client binary masked control lifecycle");
+}

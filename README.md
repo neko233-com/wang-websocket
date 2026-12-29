@@ -3,7 +3,7 @@
 English | [简体中文](README-CN.md)
 
 Bounded RFC 6455 handshake-key and frame/message codec written in Wang, for use
-with a caller-owned transport. This is **not** a socket client or server.
+with a caller-owned transport, plus an optional bounded trusted-loopback socket client/accepted-server lane. The pure codec remains independently usable.
 
 ## API
 
@@ -35,9 +35,7 @@ the message decoder.
 
 The client mask is caller-supplied **fresh unpredictable four-byte mask per
 frame**. This module does not generate mask or handshake nonce randomness,
-perform socket-level WebSocket HTTP upgrades, connect
-to servers, negotiate extensions, handle TLS or automatically reply to control
-frames. Ping/Pong/Close convenience encoders produce unmasked frames
+in the pure codec perform socket-level upgrades/connection lifecycle, negotiate extensions, handle TLS or automatically reply to control frames. The optional loopback lane below integrates verified HTTP upgrade and socket lifecycle. Ping/Pong/Close convenience encoders produce unmasked frames
 appropriate for server messages. Clients must use masked encoders.
 Only base protocol opcodes are accepted; close-code policy accepts
 1000-1014 except 1004-1006, and 3000-4999. No extension-registered codes.
@@ -91,7 +89,14 @@ and accept mismatches, and caller-owned actual local TCP upgrade followed by
 a masked Hello frame all passed. This is a codec + small loopback fixture,
 not a production WebSocket client/server, TLS or other platform validation.
 
-[Generated bilingual API HTML](docs/API.html) covers all 12 exported
-functions. Regenerate from source: `wang run tools/GenerateApi.wang`.
+[Generated bilingual API HTML](docs/API.html) became 12 exported codec functions at that stage. Regenerate from source: `wang run tools/GenerateApi.wang`.
 
 Strict ownership follow-up: fragmented frame and poison-state mutation reside inside the single-owner MessageDecoder. Public wrapper unchanged. Strict package and frame consumer checks pass; 7 affected frame/reassembly VM/native tests each. Prior separate 4 handshake tests not rerun in this owner-only stage.
+
+## Optional verified trusted-loopback socket lifecycle
+
+`ConnectLocalClient(address,target,host,origin,protocol,clientKey,bearerToken,limit,timeoutMs)` opens only canonical `127.0.0.1:port`, validates exact HTTP upgrade response/accept/protocol, no redirect. `AcceptLocalServer(socket,target,host,origin,protocol,expectedBearerDigest,limit,timeoutMs)` takes ownership of a valid accepted socket on loopback at both ends, validates exact trusted target/Host/Origin/subprotocol before sending 101, and optionally requires exact `Authorization: Bearer <64-lower-hex>` matching configured SHA256 of decoded 32-byte token. Empty expected digest requires Authorization absent. Client key and bearer must be caller-generated from an appropriate CSPRNG; fresh 4-byte mask per client frame supplied explicitly. This module does not generate secure randomness, promise constant-time authorization comparison, implement external identity/cookie policy or TLS; never expose credentials outside trusted loopback, never log raw tokens. Failed admission closes socket, no automatic retry. Exact header read 16KiB/64 fields with no overread; coalesced first frame preserved. Connect+upgrade one 1–60s deadline.
+
+`SocketConnection` single owner, raw transport message/frame cap configurable 1..1MiB (controls independent 125 bytes). `SendMessage` complete text/binary only; fragmented outbound creation remains separate codec/caller responsibility. `SendControl` explicit ping/pong/close (server empty mask, client fresh 8 hex mask chars), local validation no dispatch; after attempted send failure unknown and closes, no replay. `Receive`/`ReceiveWithCancellation(timeoutMs,token)` returns one event: complete message raw `Payload:bytes`, `fragment` (no partial bytes), `ping`/`pong`/`close` complete control or `idle` only before any frame byte without active fragment/close. Inbound fragmented assembly bounded to configured total bytes and 1024 data frames; immutable first-fragment absolute deadline retained across interleaved control and subsequent calls. Exact mask direction, canonical lengths, header/size before allocation, RSV/opcode/control, UTF8/close payload validated. Partial timeout, cancellation, malformed frame, peer close closes owner; no partial event or automatic pong/close. Caller explicitly responds to ping/close, data refused after close, both close frames close transport; explicit `Close()` may abort. No overlapping concurrent I/O on one owner; no WSS, extensions, remote service authentication, broad platform/production performance claim.
+
+Actual Mac arm64 strict package and consumer plus focused local-policy VM/native1/1 each. Independent Python stdlib RFC6455 peer `WANG_GATE_COMPILER=<frozen wang> python3 -B integration/RunSocketLoopback.py`: 11 actual scenarios per VM/native (9 grouped +2 targeted) both local Wang client and accepted server, exact Bearer digest and wrong auth/duplicate upgrade rejection, coalesced upgrade+masked binary frame and client coalesced unmasked extended-length 130-byte payload, fragmented binary and split UTF8 with interleaved ping/pong, explicit close/mask, idle vs partial timeout and active-fragment absolute deadline, cancellation, wrong accept/mask and malformed noncanonical/overcap header refused before payload. Fresh synthetic keys/masks/tokens, owned subprocesses/temp output cleaned. Compiler SHA256 `c9920faadccf02bb16526f75d3e7483bac4bf053b89dbb042debaea0174c9652`. No external endpoint or TLS/remote auth/cross-platform acceptance. [Bilingual API HTML](docs/API.html) now covers 20 exported functions/methods.
