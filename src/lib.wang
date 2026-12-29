@@ -325,6 +325,39 @@ pub class MessageDecoder {
     Used: int32;
     Opcode: int64;
     Failed: bool;
+
+    fn PartError(code: string) -> MessagePart {
+        self.Failed = true;
+        self.Used = 0; self.Opcode = 0;
+        return new MessagePart { Ok: false, Complete: false, Opcode: 0, PayloadHex: "", Error: code };
+    }
+    fn Part(hex: string) -> MessagePart {
+        if (self.Failed) { return self.PartError("decoder_failed"); }
+        // Control payload allowance is independent of the message cap.
+        var limit = self.Buffer.Len();
+        if (limit < 125) { limit = 125; }
+        var frame = DecodeFrameForPeer(hex,self.ExpectMasked,limit);
+        if (!frame.Ok) { return self.PartError(frame.Error); }
+        if (frame.Consumed != hex.Len()) { return self.PartError("trailing_frame_data"); }
+        if (frame.Opcode >= 8) {
+            if (frame.Opcode == 8) { self.Failed = true; self.Used = 0; self.Opcode = 0; }
+            return new MessagePart { Ok: true, Complete: true, Opcode: frame.Opcode, PayloadHex: frame.PayloadHex, Error: "" };
+        }
+        if (frame.Opcode == 0 && self.Opcode == 0) { return self.PartError("unexpected_continuation"); }
+        if (frame.Opcode != 0 && self.Opcode != 0) { return self.PartError("interleaved_data_frame"); }
+        var data = Crypto.HexDecodeBytes(frame.PayloadHex);
+        if (data.Len() > self.Buffer.Len()-self.Used) { return self.PartError("message_limit"); }
+        if (self.Opcode == 0) { self.Opcode = frame.Opcode; }
+        var i: int32 = 0;
+        while (i < data.Len()) { self.Buffer[self.Used+i] = data[i]; i += 1; }
+        self.Used += data.Len();
+        if (!frame.Fin) { return new MessagePart { Ok: true, Complete: false, Opcode: self.Opcode, PayloadHex: "", Error: "" }; }
+        var message = self.Buffer.Slice(0,self.Used);
+        if (self.Opcode == 1 && utf8.first_error(message) >= 0) { return self.PartError("invalid_text_utf8"); }
+        var opcode = self.Opcode;
+        self.Opcode = 0; self.Used = 0;
+        return new MessagePart { Ok: true, Complete: true, Opcode: opcode, PayloadHex: ToHex(message), Error: "" };
+    }
 }
 pub class MessagePart {
     Ok: bool;
@@ -338,38 +371,9 @@ pub fn NewMessageDecoder(expectMasked: bool, limit: int32) -> MessageDecoder {
     if (limit < 0 || limit > 16777216) { return new MessageDecoder { ExpectMasked: expectMasked, Buffer: Bytes.New(0), Used: 0, Opcode: 0, Failed: true }; }
     return new MessageDecoder { ExpectMasked: expectMasked, Buffer: Bytes.New(limit), Used: 0, Opcode: 0, Failed: false };
 }
-fn PartError(decoder: MessageDecoder, code: string) -> MessagePart {
-    decoder.Failed = true;
-    decoder.Used = 0; decoder.Opcode = 0;
-    return new MessagePart { Ok: false, Complete: false, Opcode: 0, PayloadHex: "", Error: code };
-}
 // Supply one complete frame at a time. Protocol violations poison the decoder.
 // Control frames are delivered without altering the active fragmented message.
 // @api Consume one complete frame into the message reassembler; poison on protocol error. | 将完整帧交给消息重组器，协议错误时使状态失效。
 pub fn DecodeMessagePart(decoder: MessageDecoder, hex: string) -> MessagePart {
-    if (decoder.Failed) { return PartError(decoder,"decoder_failed"); }
-    // Control payload allowance is independent of the message cap.
-    var limit = decoder.Buffer.Len();
-    if (limit < 125) { limit = 125; }
-    var frame = DecodeFrameForPeer(hex,decoder.ExpectMasked,limit);
-    if (!frame.Ok) { return PartError(decoder,frame.Error); }
-    if (frame.Consumed != hex.Len()) { return PartError(decoder,"trailing_frame_data"); }
-    if (frame.Opcode >= 8) {
-        if (frame.Opcode == 8) { decoder.Failed = true; decoder.Used = 0; decoder.Opcode = 0; }
-        return new MessagePart { Ok: true, Complete: true, Opcode: frame.Opcode, PayloadHex: frame.PayloadHex, Error: "" };
-    }
-    if (frame.Opcode == 0 && decoder.Opcode == 0) { return PartError(decoder,"unexpected_continuation"); }
-    if (frame.Opcode != 0 && decoder.Opcode != 0) { return PartError(decoder,"interleaved_data_frame"); }
-    var data = Crypto.HexDecodeBytes(frame.PayloadHex);
-    if (data.Len() > decoder.Buffer.Len()-decoder.Used) { return PartError(decoder,"message_limit"); }
-    if (decoder.Opcode == 0) { decoder.Opcode = frame.Opcode; }
-    var i: int32 = 0;
-    while (i < data.Len()) { decoder.Buffer[decoder.Used+i] = data[i]; i += 1; }
-    decoder.Used += data.Len();
-    if (!frame.Fin) { return new MessagePart { Ok: true, Complete: false, Opcode: decoder.Opcode, PayloadHex: "", Error: "" }; }
-    var message = decoder.Buffer.Slice(0,decoder.Used);
-    if (decoder.Opcode == 1 && utf8.first_error(message) >= 0) { return PartError(decoder,"invalid_text_utf8"); }
-    var opcode = decoder.Opcode;
-    decoder.Opcode = 0; decoder.Used = 0;
-    return new MessagePart { Ok: true, Complete: true, Opcode: opcode, PayloadHex: ToHex(message), Error: "" };
+    return decoder.Part(hex);
 }

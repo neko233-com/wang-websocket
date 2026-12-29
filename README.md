@@ -93,3 +93,5 @@ not a production WebSocket client/server, TLS or other platform validation.
 
 [Generated bilingual API HTML](docs/API.html) covers all 12 exported
 functions. Regenerate from source: `wang run tools/GenerateApi.wang`.
+
+Strict ownership follow-up: fragmented frame and poison-state mutation reside inside the single-owner MessageDecoder. Public wrapper unchanged. Strict package and frame consumer checks pass; 7 affected frame/reassembly VM/native tests each. Prior separate 4 handshake tests not rerun in this owner-only stage.

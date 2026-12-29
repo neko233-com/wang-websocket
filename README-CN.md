@@ -23,3 +23,5 @@ Consumed 为 hex 字符数量，输入由调用方收集完整帧后交给状态
 
 
 2026-12-29：新增严格 HTTP Upgrade 请求/101 响应校验 codec；限制 16KiB/64 字段，明确可信目标/Host/Origin、子协议；拒绝重复/折行/正文 framing、扩展和错误 key。Mac arm64 新增 4/4 VM/native，旧帧测试各 7/7；本机调用方自有 TCP 验证 Upgrade 后掩码 Hello。无完整传输/TLS/跨平台生产结论；双语 API HTML 自动生成。
+
+严格所有权修正：分片缓冲和失效状态均由单所有者 MessageDecoder 自身管理，公开调用形式不变。严格包及帧调用者检查通过，受影响帧/组装 VM/Native 各 7 项；此前 4 项握手测试在此次所有权阶段未重跑。
