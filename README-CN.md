@@ -29,3 +29,7 @@ Consumed 为 hex 字符数量，输入由调用方收集完整帧后交给状态
 新增可信回环连接：`ConnectLocalClient`/`AcceptLocalServer` 明确目标、Host、Origin、子协议和可选 bearer 摘要，严格 16KiB HTTP 首部边界并保留同包后续帧。客户端 nonce、32 字节 bearer 和每帧 mask 的安全随机值由调用方提供，不宣称实现安全随机源、恒时鉴权或 TLS。`SocketConnection` 单所有者，1..1MiB 原始二进制/文本上限，控制帧独立 125 字节；接收分片首帧绝对期限不可延长（最多1024数据帧），支持取消、空闲与部分读取超时区分、明确 ping/pong/close、发送未知结果关连接且不自动重放。出站只支持完整数据帧；控制回复由应用明确发送。实际本机独立 Python RFC6455 对端 VM/Native 各 11 场景通过，含双角色、正确/错误认证、首部后连帧、二进制/UTF8分片、掩码、超时/取消/关闭和超长/不规范长度拒绝。仅本机可信回环验证，无远程 TLS/认证或全平台生产结论。
 
 Exact Wang 1.0.10 macOS arm64 compiler SHA-256 `35f2e625b11b2976bb646ea1b2ea1d656bec898b7ce970b9dbd0c335d49573df`. 受影响范围复验：严格包和调用者、本地 socket 策略 VM/native 各 1/1、独立客户端和服务端成功路径 VM/native 各 2/2。完整 11 模式仍为此前 Wang 1.0.9 验证。
+
+## 显式操作系统安全随机数
+
+当前已验证桌面 Wang：握手 key 独立16字节 Crypto.SecureRandomBytes，检查 Result 后 baseenc.base64(true).encode(bytes) 标准带填充 Base64、不转 UTF8；每个客户端帧独立新鲜4字节 Crypto.HexEncode 得8位 hex，可选 bearer 另独立32字节/64位小写 hex。熵失败未派发，不自动重试或记录。

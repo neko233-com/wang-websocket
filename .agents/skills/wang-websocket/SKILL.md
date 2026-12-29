@@ -9,7 +9,7 @@ description: "Use strict RFC6455 codecs and optional verified bounded trusted-lo
 Use the exact package API, not a guessed standard-library equivalent.
 
 - Package: `wang-websocket`, manifest version `0.1.0`, entry `src/lib.wang`.
-- Source revision: `f164d0d437a38b4b22b7a500ef130ef9d5f4cebd` (reviewed source, not a release tag).
+- Source revision: `f32dae55157c6f6e428bc43354f5646fec050c9f` (reviewed source, not a release tag).
 - Catalog source evidence: `b4a5c41c2f68817f6fd55813736dbf84a91a4f50` (historical proof may differ from the source revision).
 - Declared dependency aliases: none. Preserve a checked lock and the configured shared cache.
 - Read `wang.toml`, `src/lib.wang`, and `README.md` before implementing a consumer; exact signatures and limitations live there. Relative imports are case-sensitive.
@@ -22,6 +22,7 @@ Use the exact package API, not a guessed standard-library equivalent.
 - Validate exact expected host/origin/subprotocol; feed complete frames to single-owner decoder with direction and message-size caps.
 - Optional trusted loopback client/server: explicit 127.0.0.1 endpoint/socket; expected target/host/origin/protocol and optional canonical 32-byte bearer SHA256 digest after admitted policy. Caller supplies CSPRNG nonce/bearer and fresh mask for every client send. Never log credentials.
 - Single-owner bounded raw message/control receive; inspect Code and Complete, reply ping/pong/close explicitly, immutable first-fragment deadline; partial/invalid/cancel failure closes without replay. Use WANG_GATE_COMPILER=wang python3 -B integration/RunSocketLoopback.py for independent local peer modes.
+- On verified desktop Wang core777b493d generate fresh 16-byte client key Result then baseenc.base64(true).encode(raw bytes), no UTF8 coercion. Each frame fresh4B Result→Crypto.HexEncode mask; optional bearer independent32B/64 hex. Stop on entropy failure, no hidden retry or logging.
 
 ## Boundaries
 
