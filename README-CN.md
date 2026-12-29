@@ -17,3 +17,6 @@ Consumed 为 hex 字符数量，输入由调用方收集完整帧后交给状态
 定向测试各 7/7 通过，native 无 unsupported。包括 RFC golden、
 125/126、65536 字节边界、异常长度、掩码、控制帧、关闭码及 UTF-8
 分片验证。未进行真实 WebSocket 连接、TLS、WBC 或跨平台测试。
+
+
+2026-12-29：旧声明迁移到 `const`；当前 Mac arm64 编译器严格 VM/native 各 7/7。

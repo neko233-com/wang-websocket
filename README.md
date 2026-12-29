@@ -52,3 +52,8 @@ control frames, close reason, split UTF-8 and fragmented sequence validation.
 No live WebSocket endpoint, TLS, WBC or cross-platform claims.
 
 Reference: [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455).
+
+
+2026-12-29: canonical Wang `const` declaration migration. Current Mac arm64
+compiler passed strict VM/native targeted suites 7/7 each. This receipt
+does not add production transport, TLS or cross-platform guarantees.
