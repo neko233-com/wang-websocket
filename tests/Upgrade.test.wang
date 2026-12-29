@@ -1,0 +1,111 @@
+import "../src/lib.wang" as ws;
+
+fn RequestHead() -> string {
+    return "GET /chat HTTP/1.1\r\nHost: server.example.com\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: http://example.com\r\nSec-WebSocket-Protocol: chat, superchat\r\nSec-WebSocket-Version: 13\r\n\r\n";
+}
+fn ServerCheck(raw:string) -> ws.UpgradeResult {
+    return ws.ValidateUpgradeRequest(raw,"/chat","server.example.com","http://example.com","chat");
+}
+@Test
+fn RfcUpgradeWithExplicitOriginAndSubprotocol() {
+    var checked=ServerCheck(RequestHead());
+    Assert(checked.Ok); AssertEq(checked.Protocol,"chat");
+    AssertEq(checked.Response,"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: chat\r\n\r\n");
+    var client=ws.ValidateUpgradeResponse(checked.Response,"dGhlIHNhbXBsZSBub25jZQ==","chat");
+    Assert(client.Ok); AssertEq(client.Protocol,"chat");
+    var noProtocol=ws.ValidateUpgradeRequest(RequestHead(),"/chat","SERVER.EXAMPLE.COM","http://example.com","");
+    Assert(noProtocol.Ok); Assert(!noProtocol.Response.Contains("Sec-WebSocket-Protocol"));
+    Assert(ws.ValidateUpgradeResponse(noProtocol.Response,"dGhlIHNhbXBsZSBub25jZQ==","").Ok);
+    var nonBrowser=RequestHead().Replace("Origin: http://example.com\r\n","");
+    Assert(ws.ValidateUpgradeRequest(nonBrowser,"/chat","server.example.com","","chat").Ok);
+}
+@Test
+fn UpgradeRejectsAmbiguousFramingAndPolicyMismatch() {
+    var req=RequestHead();
+    for bad in [
+        req.Replace("Host: server.example.com","Host: server.example.com\r\nhOST: attacker.example"),
+        req.Replace("Host: server.example.com","Host: server.example.com\r\n folded: value"),
+        req.Replace("Connection: keep-alive, Upgrade","Connection: notupgrade"),
+        req.Replace("Connection: keep-alive, Upgrade","Connection: Upgrade, close"),
+        req.Replace("Connection: keep-alive, Upgrade","Connection: Upgrade,"),
+        req.Replace("Upgrade: WebSocket","Upgrade: websocket, h2"),
+        req.Replace("Sec-WebSocket-Version: 13","Sec-WebSocket-Version: 12"),
+        req.Replace("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==","Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZx=="),
+        req.Replace("Origin: http://example.com","Origin: http://evil.example"),
+        req.Replace("GET /chat","POST /chat"),
+        req.Replace("/chat HTTP","/other HTTP"),
+        req.Replace("Sec-WebSocket-Protocol: chat, superchat","Sec-WebSocket-Protocol: CHAT"),
+        req.Replace("Sec-WebSocket-Protocol: chat, superchat","Sec-WebSocket-Protocol: chat, chat"),
+        req.Replace("Sec-WebSocket-Version: 13","Sec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: permessage-deflate"),
+        req.Replace("Sec-WebSocket-Version: 13","Sec-WebSocket-Version: 13\r\nContent-Length: 0"),
+        req.Replace("Sec-WebSocket-Version: 13","Sec-WebSocket-Version: 13\r\nTransfer-Encoding: chunked"),
+        req.Replace("\r\n","\n"),
+        req+"trailing-data"
+    ] {
+        var result=ServerCheck(bad);
+        Assert(!result.Ok); AssertEq(result.Response,"");
+    }
+    Assert(!ws.ValidateUpgradeRequest(req,"/chat","server.example.com","","chat").Ok);
+    Assert(!ws.ValidateUpgradeRequest(req,"/chat","server.example.com","null","chat").Ok);
+    Assert(!ws.ValidateUpgradeRequest(req,"/chat","server.example.com","http://example.com","not offered").Ok);
+    var large="";
+    for i in 0..17000 { large+="x"; }
+    Assert(!ServerCheck(req.Replace("Sec-WebSocket-Version: 13","Sec-WebSocket-Version: 13\r\nX-Large: "+large)).Ok);
+}
+@Test
+fn UpgradeResponseRejectsAcceptMismatchAndUnexpectedNegotiation() {
+    var raw=ServerCheck(RequestHead()).Response;
+    var key="dGhlIHNhbXBsZSBub25jZQ==";
+    for bad in [
+        raw.Replace("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=","AAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+        raw.Replace("101 Switching","200 Switching"),
+        raw.Replace("Connection: Upgrade","Connection: keep-alive"),
+        raw.Replace("Sec-WebSocket-Protocol: chat","Sec-WebSocket-Protocol: superchat"),
+        raw.Replace("Sec-WebSocket-Protocol: chat","Sec-WebSocket-Protocol: chat, superchat"),
+        raw.Replace("Sec-WebSocket-Protocol: chat","Sec-WebSocket-Protocol: chat\r\nSec-WebSocket-Extensions: permessage-deflate"),
+        raw.Replace("Sec-WebSocket-Protocol: chat","Sec-WebSocket-Protocol: chat\r\nsec-websocket-protocol: chat"),
+        raw.Replace("Sec-WebSocket-Protocol: chat","Sec-WebSocket-Protocol: chat\r\nContent-Length: 0"),
+        raw+"trailing"
+    ] {
+        Assert(!ws.ValidateUpgradeResponse(bad,key,"chat").Ok);
+    }
+    Assert(!ws.ValidateUpgradeResponse(raw,key,"").Ok);
+    Assert(!ws.ValidateUpgradeResponse(raw,"invalid","chat").Ok);
+}
+
+fn ReadHead(socket:int64) -> string {
+    var raw="";
+    while (!raw.Contains("\r\n\r\n") && raw.Len()<=16384) {
+        var part=Net.TcpRecv(socket,4096); if (part=="") { break; } raw+=part;
+    }
+    return raw;
+}
+fn CallerOwnedServer(address:Channel<string>, done:Channel<int>) {
+    var listener=Net.TcpListen("127.0.0.1:0");
+    address.Send(Net.LocalAddr(listener));
+    var peer=Net.TcpAccept(listener); Net.SetTimeout(peer,1500);
+    var upgrade=ServerCheck(ReadHead(peer));
+    Assert(upgrade.Ok);
+    Net.TcpSend(peer,upgrade.Response);
+    var hex="";
+    while (hex.Len()<22) {
+        var part=Net.TcpRecvHex(peer,11-hex.Len()/2); if (part=="") { break; } hex+=part;
+    }
+    var frame=ws.DecodeFrameForPeer(hex,true,16);
+    Assert(frame.Ok); AssertEq(frame.Opcode,1); AssertEq(frame.PayloadHex,"48656c6c6f");
+    Net.Close(peer); Net.Close(listener); done.Send(1);
+}
+@Test
+fn CallerOwnedLoopbackUpgradeThenMaskedFrame() {
+    var address:Channel<string> = Channel.Create(1);
+    var done:Channel<int> = Channel.Create(1);
+    wang func CallerOwnedServer(address,done);
+    var socket=Net.TcpConnect(address.Receive()); Net.SetTimeout(socket,1500);
+    Net.TcpSend(socket,RequestHead());
+    var response=ws.ValidateUpgradeResponse(ReadHead(socket),"dGhlIHNhbXBsZSBub25jZQ==","chat");
+    Assert(response.Ok); AssertEq(response.Protocol,"chat");
+    // Synthetic mask for deterministic fixture only; production caller uses fresh CSPRNG.
+    Net.TcpSendHex(socket,ws.EncodeFrame(1,"48656c6c6f",true,"37fa213d"));
+    AssertEq(done.Receive(),1);
+    Net.Close(socket);
+}

@@ -1,6 +1,7 @@
 // RFC 6455 bounded frame codec. Hex input/output is transport-independent.
 import baseenc;
 import utf8;
+import uri;
 
 pub class Frame {
     Ok: bool;
@@ -66,13 +67,149 @@ fn ValidPayload(fin: bool, opcode: int64, data: bytes) -> bool {
     return true;
 }
 // Base64 key must decode to exactly 16 bytes. No nonce or random mask generation.
+// @api Validate a canonical 16-byte Base64 nonce and derive the RFC accept key. | 校验规范的 16 字节 Base64 随机值并生成 RFC 响应键。
 pub fn AcceptKey(clientKey: string) -> string {
     if (clientKey.Len() != 24) { return ""; }
     var key = baseenc.base64(true).decode(clientKey);
-    if (!key.ok || key.data.Len() != 16) { return ""; }
+    if (!key.ok || key.data.Len() != 16 || baseenc.base64(true).encode(key.data) != clientKey) { return ""; }
     var rawHex = Crypto.Sha1(clientKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
     return baseenc.base64(true).encode(Crypto.HexDecodeBytes(rawHex));
 }
+// Strict, caller-owned HTTP/1.1 upgrade header codec. No socket side effects.
+pub class UpgradeResult {
+    Ok: bool;
+    Error: string;
+    Protocol: string;
+    Response: string;
+}
+class UpgradeHead {
+    Ok: bool;
+    FirstLine: string;
+    Headers: Map<string,string>;
+}
+fn BadUpgrade(code:string) -> UpgradeResult {
+    return new UpgradeResult { Ok:false, Error:code, Protocol:"", Response:"" };
+}
+fn BadHead() -> UpgradeHead {
+    return new UpgradeHead { Ok:false, FirstLine:"", Headers:Map.New() };
+}
+fn IsToken(value:string) -> bool {
+    var data=value.AsBytes();
+    if (data.Len()<1 || data.Len()>1024) { return false; }
+    for i in 0..data.Len() {
+        var c=data[i];
+        if (!((c>=48 && c<=57)||(c>=65 && c<=90)||(c>=97 && c<=122)||
+            c==33||c==35||c==36||c==37||c==38||c==39||c==42||c==43||c==45||c==46||c==94||c==95||c==96||c==124||c==126)) { return false; }
+    }
+    return true;
+}
+fn AsciiLine(value:string, allowTab:bool) -> bool {
+    var data=value.AsBytes();
+    for i in 0..data.Len() {
+        var c=data[i];
+        if (c==9 && allowTab) { continue; }
+        if (c<32 || c>126) { return false; }
+    }
+    return true;
+}
+fn ReadUpgradeHead(raw:string) -> UpgradeHead {
+    var size=raw.AsBytes().Len();
+    if (size<4 || size>16384 || !raw.EndsWith("\r\n\r\n")) { return BadHead(); }
+    var lines=raw.Substr(0,raw.Len()-4).Split("\r\n");
+    if (lines.Len()<2 || lines.Len()>65 || !AsciiLine(lines[0],false)) { return BadHead(); }
+    var headers:Map<string,string> = Map.New();
+    for i in 1..lines.Len() {
+        var line=lines[i];
+        if (!AsciiLine(line,true)) { return BadHead(); }
+        var colon=line.IndexOf(":");
+        if (colon<=0) { return BadHead(); }
+        var name=line.Substr(0,colon);
+        if (!IsToken(name)) { return BadHead(); }
+        var key=name.ToLower();
+        if (headers.Has(key)) { return BadHead(); } // no ambiguous duplicate fields
+        var value=line.Substr(colon+1,line.Len()-colon-1).Trim();
+        headers.Set(key,value);
+    }
+    return new UpgradeHead { Ok:true, FirstLine:lines[0], Headers:headers };
+}
+fn TokenList(value:string, target:string, fold:bool, denyClose:bool) -> bool {
+    var tokens=value.Split(",");
+    if (tokens.Len()<1 || tokens.Len()>64) { return false; }
+    var seen:Map<string,bool> = Map.New();
+    var found=false;
+    for i in 0..tokens.Len() {
+        var token=tokens[i].Trim();
+        if (!IsToken(token)) { return false; }
+        if (fold) { token=token.ToLower(); }
+        if (seen.Has(token) || (denyClose && token=="close")) { return false; }
+        seen.Set(token,true);
+        if (token==target) { found=true; }
+    }
+    return target=="" || found;
+}
+fn UpgradeCommon(head:UpgradeHead) -> bool {
+    if (!head.Ok) { return false; }
+    var h=head.Headers;
+    if (h.Has("transfer-encoding") || h.Has("content-length") || h.Has("expect") || h.Has("sec-websocket-extensions")) { return false; }
+    if (!h.Has("connection") || !h.Has("upgrade")) { return false; }
+    return TokenList(h.Get("connection"),"upgrade",true,true) && h.Get("upgrade").ToLower()=="websocket";
+}
+fn ValidHost(value:string) -> bool {
+    if (value=="" || !AsciiLine(value,false)) { return false; }
+    var a=uri.parse("http://"+value);
+    return a.ok && a.host!="" && a.path=="" && !a.has_query && !a.has_fragment;
+}
+fn ValidTarget(value:string) -> bool {
+    if (!value.StartsWith("/") || !AsciiLine(value,false)) { return false; }
+    var a=uri.parse(value);
+    return a.ok && a.scheme=="" && a.host=="" && !a.has_fragment;
+}
+fn ValidOrigin(value:string) -> bool {
+    if (!AsciiLine(value,false)) { return false; }
+    var a=uri.parse(value);
+    var scheme=a.scheme.ToLower();
+    return a.ok && (scheme=="http" || scheme=="https") && a.host!="" && a.path=="" && !a.has_query && !a.has_fragment;
+}
+// Explicit origin policy: empty expectedOrigin requires Origin absent;
+// otherwise a valid http(s) origin must match the configured string exactly.
+// @api Validate an exact trusted target, host, origin and selected subprotocol; render 101 on success. | 校验精确信任的目标、主机、来源及选定子协议，成功时生成 101。
+pub fn ValidateUpgradeRequest(raw:string, expectedTarget:string, expectedHost:string, expectedOrigin:string, selectedProtocol:string) -> UpgradeResult {
+    if (!ValidTarget(expectedTarget) || !ValidHost(expectedHost) ||
+        (expectedOrigin!="" && !ValidOrigin(expectedOrigin)) ||
+        (selectedProtocol!="" && !IsToken(selectedProtocol))) { return BadUpgrade("invalid_policy"); }
+    var head=ReadUpgradeHead(raw);
+    if (!UpgradeCommon(head)) { return BadUpgrade("invalid_upgrade_headers"); }
+    if (head.FirstLine!="GET "+expectedTarget+" HTTP/1.1") { return BadUpgrade("invalid_request_target"); }
+    var h=head.Headers;
+    if (!h.Has("host") || !ValidHost(h.Get("host")) || h.Get("host").ToLower()!=expectedHost.ToLower()) { return BadUpgrade("host_not_allowed"); }
+    if (expectedOrigin=="") {
+        if (h.Has("origin")) { return BadUpgrade("origin_not_allowed"); }
+    } else if (!h.Has("origin") || h.Get("origin")!=expectedOrigin) { return BadUpgrade("origin_not_allowed"); }
+    if (!h.Has("sec-websocket-version") || h.Get("sec-websocket-version")!="13" || !h.Has("sec-websocket-key")) { return BadUpgrade("invalid_version_or_key"); }
+    var accept=AcceptKey(h.Get("sec-websocket-key"));
+    if (accept=="") { return BadUpgrade("invalid_version_or_key"); }
+    if (h.Has("sec-websocket-protocol")) {
+        if (!TokenList(h.Get("sec-websocket-protocol"),selectedProtocol,false,false)) { return BadUpgrade("subprotocol_not_offered"); }
+    } else if (selectedProtocol!="") { return BadUpgrade("subprotocol_not_offered"); }
+    var response="HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "+accept+"\r\n";
+    if (selectedProtocol!="") { response+="Sec-WebSocket-Protocol: "+selectedProtocol+"\r\n"; }
+    return new UpgradeResult { Ok:true, Error:"", Protocol:selectedProtocol, Response:response+"\r\n" };
+}
+// @api Verify a final 101 response, accept key and exact expected subprotocol. | 校验最终 101 响应、响应键及精确预期子协议。
+pub fn ValidateUpgradeResponse(raw:string, clientKey:string, expectedProtocol:string) -> UpgradeResult {
+    var accept=AcceptKey(clientKey);
+    if (accept=="" || (expectedProtocol!="" && !IsToken(expectedProtocol))) { return BadUpgrade("invalid_policy"); }
+    var head=ReadUpgradeHead(raw);
+    if (!UpgradeCommon(head) || !head.FirstLine.StartsWith("HTTP/1.1 101 ")) { return BadUpgrade("invalid_upgrade_response"); }
+    var h=head.Headers;
+    if (!h.Has("sec-websocket-accept") || h.Get("sec-websocket-accept")!=accept) { return BadUpgrade("accept_mismatch"); }
+    if (expectedProtocol=="") {
+        if (h.Has("sec-websocket-protocol")) { return BadUpgrade("unexpected_subprotocol"); }
+    } else if (!h.Has("sec-websocket-protocol") || h.Get("sec-websocket-protocol")!=expectedProtocol) { return BadUpgrade("subprotocol_mismatch"); }
+    return new UpgradeResult { Ok:true, Error:"", Protocol:expectedProtocol, Response:"" };
+}
+
+// @api Encode a validated frame fragment with caller-owned masking. | 使用调用方提供的掩码编码经过校验的分片。
 pub fn EncodeFragment(fin: bool, opcode: int64, payloadHex: string, masked: bool, maskHex: string) -> string {
     if (!ValidOpcode(opcode) || payloadHex.Len() > 33554432 || !IsHex(payloadHex)) { return ""; }
     if ((masked && (maskHex.Len() != 8 || !IsHex(maskHex))) || (!masked && maskHex != "")) { return ""; }
@@ -114,6 +251,7 @@ pub fn EncodeFragment(fin: bool, opcode: int64, payloadHex: string, masked: bool
     }
     return ToHex(result);
 }
+// @api Encode one final data or control frame. | 编码单个最终数据帧或控制帧。
 pub fn EncodeFrame(opcode: int64, payloadHex: string, masked: bool, maskHex: string) -> string {
     return EncodeFragment(true,opcode,payloadHex,masked,maskHex);
 }
@@ -165,15 +303,20 @@ fn DecodeBounded(hex: string, limit: int32, enforceMask: bool, wantMask: bool) -
     if (!ValidPayload(fin,opcode,payload)) { return Failed("invalid_payload"); }
     return new Frame { Ok: true, Fin: fin, Opcode: opcode, Masked: masked, PayloadHex: ToHex(payload), Consumed: (pos+length)*2, Error: "" };
 }
+// @api Decode one bounded frame and report consumed hex characters. | 解码单个有界帧并返回消耗的十六进制字符数。
 pub fn DecodeFrame(hex: string) -> Frame {
     return DecodeBounded(hex,16777216,false,false);
 }
 // Receiving clients require unmasked frames; receiving servers require masked frames.
+// @api Decode a bounded frame while enforcing peer mask direction. | 解码有界帧并强制验证对端掩码方向。
 pub fn DecodeFrameForPeer(hex: string, expectMasked: bool, limit: int32) -> Frame {
     return DecodeBounded(hex,limit,true,expectMasked);
 }
+// @api Encode an unmasked server Ping frame. | 编码无掩码的服务端 Ping 帧。
 pub fn PingFrame(payloadHex: string) -> string { return EncodeFrame(9,payloadHex,false,""); }
+// @api Encode an unmasked server Pong frame. | 编码无掩码的服务端 Pong 帧。
 pub fn PongFrame(payloadHex: string) -> string { return EncodeFrame(10,payloadHex,false,""); }
+// @api Encode an unmasked server close frame with empty payload. | 编码正文为空的无掩码服务端关闭帧。
 pub fn CloseFrame() -> string { return EncodeFrame(8,"",false,""); }
 
 pub class MessageDecoder {
@@ -190,6 +333,7 @@ pub class MessagePart {
     PayloadHex: string;
     Error: string;
 }
+// @api Create a bounded single-owner message reassembler. | 创建有界单所有者消息重组器。
 pub fn NewMessageDecoder(expectMasked: bool, limit: int32) -> MessageDecoder {
     if (limit < 0 || limit > 16777216) { return new MessageDecoder { ExpectMasked: expectMasked, Buffer: Bytes.New(0), Used: 0, Opcode: 0, Failed: true }; }
     return new MessageDecoder { ExpectMasked: expectMasked, Buffer: Bytes.New(limit), Used: 0, Opcode: 0, Failed: false };
@@ -201,6 +345,7 @@ fn PartError(decoder: MessageDecoder, code: string) -> MessagePart {
 }
 // Supply one complete frame at a time. Protocol violations poison the decoder.
 // Control frames are delivered without altering the active fragmented message.
+// @api Consume one complete frame into the message reassembler; poison on protocol error. | 将完整帧交给消息重组器，协议错误时使状态失效。
 pub fn DecodeMessagePart(decoder: MessageDecoder, hex: string) -> MessagePart {
     if (decoder.Failed) { return PartError(decoder,"decoder_failed"); }
     // Control payload allowance is independent of the message cap.
