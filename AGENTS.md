@@ -1,7 +1,7 @@
 # wang-websocket agent guidance
 
 - Load [the repository skill](.agents/skills/wang-websocket/SKILL.md) before changing or consuming this library. It contains exact API routing, known bounds, source pin and targeted validation.
-- Follow Wang canonical `const` / `var`, `@Test`, PascalCase names and exact import paths where the current compiler supports them.
+- Follow Wang canonical `const` / `var`, `@Test`, PascalCase code-visible dependency keys, import aliases and exact paths. Preserve Git distribution identifiers; no retired aliases.
 - Prefer local incremental checks; reuse the configured shared dependency cache. Keep logs, temporary fixtures and generated build data out of commits. Do not assume authority to contact an external service or push unrelated files.
 - Update the skill when public APIs, failure semantics, dependencies, or verification commands change.
 

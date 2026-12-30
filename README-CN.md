@@ -32,4 +32,8 @@ Exact Wang 1.0.10 macOS arm64 compiler SHA-256 `35f2e625b11b2976bb646ea1b2ea1d65
 
 ## 显式操作系统安全随机数
 
-当前已验证桌面 Wang：握手 key 独立16字节 Crypto.SecureRandomBytes，检查 Result 后 baseenc.base64(true).encode(bytes) 标准带填充 Base64、不转 UTF8；每个客户端帧独立新鲜4字节 Crypto.HexEncode 得8位 hex，可选 bearer 另独立32字节/64位小写 hex。熵失败未派发，不自动重试或记录。
+当前已验证桌面 Wang：握手 key 独立16字节 Crypto.SecureRandomBytes，检查 Result 后 BaseEnc.base64(true).encode(bytes) 标准带填充 Base64、不转 UTF8；每个客户端帧独立新鲜4字节 Crypto.HexEncode 得8位 hex，可选 bearer 另独立32字节/64位小写 hex。熵失败未派发，不自动重试或记录。
+
+## Canonical source / 规范源码
+
+Use dependency key/import alias `Ws` and exact `src/Lib.wang` entry; Git distribution and historical tags unchanged. Actual strict retirement compiler19f2689062bb with CWANG=0 on Mac: ownership clean and 12/12 local synthetic VM tests. No new live service or native/platform claim.

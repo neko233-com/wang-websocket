@@ -1,7 +1,7 @@
 // RFC 6455 bounded frame codec. Hex input/output is transport-independent.
-import baseenc;
-import utf8;
-import uri;
+import BaseEnc;
+import Utf8;
+import Uri;
 
 pub class Frame {
     Ok: bool;
@@ -57,23 +57,23 @@ fn ValidClose(data: bytes) -> bool {
     if (data.Len() == 1) { return false; }
     var code = data[0]*256 + data[1];
     var allowed = (code >= 1000 && code <= 1014 && code != 1004 && code != 1005 && code != 1006) || (code >= 3000 && code <= 4999);
-    return allowed && utf8.first_error(data.Slice(2,data.Len())) < 0;
+    return allowed && Utf8.first_error(data.Slice(2,data.Len())) < 0;
 }
 fn ValidPayload(fin: bool, opcode: int64, data: bytes) -> bool {
     if (!ValidOpcode(opcode)) { return false; }
     if (opcode >= 8 && (!fin || data.Len() > 125)) { return false; }
     if (opcode == 8 && !ValidClose(data)) { return false; }
-    if (opcode == 1 && fin && utf8.first_error(data) >= 0) { return false; }
+    if (opcode == 1 && fin && Utf8.first_error(data) >= 0) { return false; }
     return true;
 }
 // Base64 key must decode to exactly 16 bytes. No nonce or random mask generation.
 // @api Validate a canonical 16-byte Base64 nonce and derive the RFC accept key. | 校验规范的 16 字节 Base64 随机值并生成 RFC 响应键。
 pub fn AcceptKey(clientKey: string) -> string {
     if (clientKey.Len() != 24) { return ""; }
-    var key = baseenc.base64(true).decode(clientKey);
-    if (!key.ok || key.data.Len() != 16 || baseenc.base64(true).encode(key.data) != clientKey) { return ""; }
+    var key = BaseEnc.base64(true).decode(clientKey);
+    if (!key.ok || key.data.Len() != 16 || BaseEnc.base64(true).encode(key.data) != clientKey) { return ""; }
     var rawHex = Crypto.Sha1(clientKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-    return baseenc.base64(true).encode(Crypto.HexDecodeBytes(rawHex));
+    return BaseEnc.base64(true).encode(Crypto.HexDecodeBytes(rawHex));
 }
 // Strict, caller-owned HTTP/1.1 upgrade header codec. No socket side effects.
 pub class UpgradeResult {
@@ -156,17 +156,17 @@ fn UpgradeCommon(head:UpgradeHead) -> bool {
 }
 fn ValidHost(value:string) -> bool {
     if (value=="" || !AsciiLine(value,false)) { return false; }
-    var a=uri.parse("http://"+value);
+    var a=Uri.parse("http://"+value);
     return a.ok && a.host!="" && a.path=="" && !a.has_query && !a.has_fragment;
 }
 fn ValidTarget(value:string) -> bool {
     if (!value.StartsWith("/") || !AsciiLine(value,false)) { return false; }
-    var a=uri.parse(value);
+    var a=Uri.parse(value);
     return a.ok && a.scheme=="" && a.host=="" && !a.has_fragment;
 }
 fn ValidOrigin(value:string) -> bool {
     if (!AsciiLine(value,false)) { return false; }
-    var a=uri.parse(value);
+    var a=Uri.parse(value);
     var scheme=a.scheme.ToLower();
     return a.ok && (scheme=="http" || scheme=="https") && a.host!="" && a.path=="" && !a.has_query && !a.has_fragment;
 }
@@ -353,7 +353,7 @@ pub class MessageDecoder {
         self.Used += data.Len();
         if (!frame.Fin) { return new MessagePart { Ok: true, Complete: false, Opcode: self.Opcode, PayloadHex: "", Error: "" }; }
         var message = self.Buffer.Slice(0,self.Used);
-        if (self.Opcode == 1 && utf8.first_error(message) >= 0) { return self.PartError("invalid_text_utf8"); }
+        if (self.Opcode == 1 && Utf8.first_error(message) >= 0) { return self.PartError("invalid_text_utf8"); }
         var opcode = self.Opcode;
         self.Opcode = 0; self.Used = 0;
         return new MessagePart { Ok: true, Complete: true, Opcode: opcode, PayloadHex: ToHex(message), Error: "" };
@@ -569,7 +569,7 @@ pub class SocketConnection {
         if (token.IsCancelled()||Time.NowUs()>=deadline) { return self.ReceiveFailure(SocketError(deadline,token,"timeout")); }
         if (!fin) { return SocketEmptyEvent(true,"fragment",self.FragmentOpcode); }
         const message=self.Buffer.Slice(0,self.Used); const kind=self.FragmentOpcode;
-        if (kind==1&&!utf8.valid(message)) { return self.ReceiveFailure("invalid_text_utf8"); }
+        if (kind==1&&!Utf8.valid(message)) { return self.ReceiveFailure("invalid_text_utf8"); }
         if (token.IsCancelled()||Time.NowUs()>=deadline) { return self.ReceiveFailure(SocketError(deadline,token,"timeout")); }
         self.FragmentOpcode=0; self.FragmentDeadline=0; self.Fragments=0; self.Used=0; self.Buffer=Bytes.New(0);
         return new SocketEvent { Ok:true, Code:"message", Complete:true, Opcode:kind, Payload:message };

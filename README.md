@@ -105,4 +105,8 @@ Exact Wang 1.0.10 macOS arm64 compiler SHA-256 `35f2e625b11b2976bb646ea1b2ea1d65
 
 ## Explicit OS entropy
 
-For verified desktop Wang, use independent fresh `Crypto.SecureRandomBytes(16)` for the client handshake key, check Result and encode raw bytes with `baseenc.base64(true).encode(bytes)` (standard padded Base64, no UTF8 coercion). Each client frame uses another fresh 4-byte result encoded by Crypto.HexEncode (8 hex chars); optional bearer independently32 bytes/64 lowercase hex. Failure stops before dispatch; no hidden retry or token logging. See [core entropy contract](https://github.com/neko233-com/wang-mig/blob/777b493dca33bd14e4bc3f81f96747f24d2e8d26/docs/secure-random.md).
+For verified desktop Wang, use independent fresh `Crypto.SecureRandomBytes(16)` for the client handshake key, check Result and encode raw bytes with `BaseEnc.base64(true).encode(bytes)` (standard padded Base64, no UTF8 coercion). Each client frame uses another fresh 4-byte result encoded by Crypto.HexEncode (8 hex chars); optional bearer independently32 bytes/64 lowercase hex. Failure stops before dispatch; no hidden retry or token logging. See [core entropy contract](https://github.com/neko233-com/wang-mig/blob/777b493dca33bd14e4bc3f81f96747f24d2e8d26/docs/secure-random.md).
+
+## Canonical source / 规范源码
+
+Use dependency key/import alias `Ws` and exact `src/Lib.wang` entry; Git distribution and historical tags unchanged. Actual strict retirement compiler19f2689062bb with CWANG=0 on Mac: ownership clean and 12/12 local synthetic VM tests. No new live service or native/platform claim.

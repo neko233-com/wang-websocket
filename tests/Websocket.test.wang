@@ -1,62 +1,62 @@
-import "../src/lib.wang" as ws;
+import "../src/Lib.wang" as Ws;
 
 @Test
 fn rfc6455_accept_key(){
-    AssertEq(ws.AcceptKey("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    AssertEq(Ws.AcceptKey("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
 }
 
 @Test
 fn frames_roundtrip_masked_and_unmasked(){
     const mask = "37fa213d";
-    const encoded = ws.EncodeFrame(1, "68656c6c6f", true, mask);
+    const encoded = Ws.EncodeFrame(1, "68656c6c6f", true, mask);
     Assert(encoded.StartsWith("8185"));
-    const f = ws.DecodeFrame(encoded);
+    const f = Ws.DecodeFrame(encoded);
     Assert(f.Ok);
     Assert(f.Fin);
     AssertEq(f.Opcode, 1);
     Assert(f.Masked);
     AssertEq(f.PayloadHex, "68656c6c6f");
     AssertEq(f.Consumed, encoded.Len());
-    const ping = ws.PingFrame("aabb");
-    const p = ws.DecodeFrame(ping);
+    const ping = Ws.PingFrame("aabb");
+    const p = Ws.DecodeFrame(ping);
     Assert(p.Ok);
     AssertEq(p.Opcode, 9);
     AssertEq(p.PayloadHex, "aabb");
-    Assert(!ws.DecodeFrame("81").Ok);
+    Assert(!Ws.DecodeFrame("81").Ok);
 }
 
 @Test
 fn StrictFramingAndGoldenMask() {
-    AssertEq(ws.EncodeFrame(1,"48656c6c6f",true,"37fa213d"), "818537fa213d7f9f4d5158");
-    AssertEq(ws.EncodeFrame(1,"0g",false,""), "");
-    AssertEq(ws.EncodeFrame(1,"a",false,""), "");
-    AssertEq(ws.EncodeFrame(1,"",true,"aa"), "");
-    AssertEq(ws.EncodeFrame(3,"",false,""), "");
-    Assert(!ws.DecodeFrame("c100").Ok);
-    Assert(!ws.DecodeFrame("8300").Ok);
-    Assert(!ws.DecodeFrame("8101gg").Ok);
-    Assert(!ws.DecodeFrame("817e0000").Ok);
-    Assert(!ws.DecodeFrame("817f0000000000000000").Ok);
-    Assert(!ws.DecodeFrame("817f8000000000000000").Ok);
-    Assert(!ws.DecodeFrame("817f7fffffffffffffff").Ok);
-    Assert(!ws.DecodeFrame("0900").Ok);
-    Assert(!ws.DecodeFrame("897e007e").Ok);
-    Assert(!ws.DecodeFrame("880103").Ok);
-    Assert(!ws.DecodeFrame("880203ed").Ok);
-    Assert(!ws.DecodeFrame("880303e8ff").Ok);
-    Assert(!ws.DecodeFrame("8101ff").Ok);
-    AssertEq(ws.AcceptKey("invalid"), "");
+    AssertEq(Ws.EncodeFrame(1,"48656c6c6f",true,"37fa213d"), "818537fa213d7f9f4d5158");
+    AssertEq(Ws.EncodeFrame(1,"0g",false,""), "");
+    AssertEq(Ws.EncodeFrame(1,"a",false,""), "");
+    AssertEq(Ws.EncodeFrame(1,"",true,"aa"), "");
+    AssertEq(Ws.EncodeFrame(3,"",false,""), "");
+    Assert(!Ws.DecodeFrame("c100").Ok);
+    Assert(!Ws.DecodeFrame("8300").Ok);
+    Assert(!Ws.DecodeFrame("8101gg").Ok);
+    Assert(!Ws.DecodeFrame("817e0000").Ok);
+    Assert(!Ws.DecodeFrame("817f0000000000000000").Ok);
+    Assert(!Ws.DecodeFrame("817f8000000000000000").Ok);
+    Assert(!Ws.DecodeFrame("817f7fffffffffffffff").Ok);
+    Assert(!Ws.DecodeFrame("0900").Ok);
+    Assert(!Ws.DecodeFrame("897e007e").Ok);
+    Assert(!Ws.DecodeFrame("880103").Ok);
+    Assert(!Ws.DecodeFrame("880203ed").Ok);
+    Assert(!Ws.DecodeFrame("880303e8ff").Ok);
+    Assert(!Ws.DecodeFrame("8101ff").Ok);
+    AssertEq(Ws.AcceptKey("invalid"), "");
 }
 @Test
 fn RoleAndLengthBoundaries() {
-    Assert(!ws.DecodeFrameForPeer("8100", true, 1024).Ok);
-    Assert(!ws.DecodeFrameForPeer("818001020304", false, 1024).Ok);
-    Assert(ws.DecodeFrameForPeer("818001020304", true, 1024).Ok);
-    Assert(!ws.DecodeFrameForPeer("82020102", false, 1).Ok);
+    Assert(!Ws.DecodeFrameForPeer("8100", true, 1024).Ok);
+    Assert(!Ws.DecodeFrameForPeer("818001020304", false, 1024).Ok);
+    Assert(Ws.DecodeFrameForPeer("818001020304", true, 1024).Ok);
+    Assert(!Ws.DecodeFrameForPeer("82020102", false, 1).Ok);
     var payload = Bytes.New(65536);
-    var hex = ws.EncodeFragment(true, 2, ToHex(payload), false, "");
+    var hex = Ws.EncodeFragment(true, 2, ToHex(payload), false, "");
     Assert(hex.StartsWith("827f0000000000010000"));
-    Assert(ws.DecodeFrame(hex).Ok);
+    Assert(Ws.DecodeFrame(hex).Ok);
 }
 fn ToHex(data: bytes) -> string {
     var result = Bytes.New(data.Len()*2);
@@ -67,42 +67,42 @@ fn ToHex(data: bytes) -> string {
 
 @Test
 fn FragmentSequenceAndUtf8() {
-    var d = ws.NewMessageDecoder(false, 16);
-    var part = ws.DecodeMessagePart(d, "0101e4");
+    var d = Ws.NewMessageDecoder(false, 16);
+    var part = Ws.DecodeMessagePart(d, "0101e4");
     Assert(part.Ok); Assert(!part.Complete);
-    var ping = ws.DecodeMessagePart(d, "8900");
+    var ping = Ws.DecodeMessagePart(d, "8900");
     Assert(ping.Ok); Assert(ping.Complete); AssertEq(ping.Opcode, 9);
-    var end = ws.DecodeMessagePart(d, "8002b8ad");
+    var end = Ws.DecodeMessagePart(d, "8002b8ad");
     Assert(end.Ok); Assert(end.Complete); AssertEq(end.Opcode, 1); AssertEq(end.PayloadHex, "e4b8ad");
-    Assert(!ws.DecodeMessagePart(d, "8000").Ok);
-    var d2 = ws.NewMessageDecoder(false, 2);
-    Assert(ws.DecodeMessagePart(d2, "02020102").Ok);
-    Assert(!ws.DecodeMessagePart(d2, "800103").Ok);
+    Assert(!Ws.DecodeMessagePart(d, "8000").Ok);
+    var d2 = Ws.NewMessageDecoder(false, 2);
+    Assert(Ws.DecodeMessagePart(d2, "02020102").Ok);
+    Assert(!Ws.DecodeMessagePart(d2, "800103").Ok);
 }
 
 @Test
 fn ShortExtendedLengthAndCloseValidation() {
     var n125 = ToHex(Bytes.New(125));
     var n126 = ToHex(Bytes.New(126));
-    Assert(ws.EncodeFrame(9,n125,false,"").StartsWith("897d"));
-    AssertEq(ws.EncodeFrame(9,n126,false,""), "");
-    var binary = ws.EncodeFrame(2,n126,false,"");
+    Assert(Ws.EncodeFrame(9,n125,false,"").StartsWith("897d"));
+    AssertEq(Ws.EncodeFrame(9,n126,false,""), "");
+    var binary = Ws.EncodeFrame(2,n126,false,"");
     Assert(binary.StartsWith("827e007e"));
-    AssertEq(ws.DecodeFrame(binary + "8900").Consumed, binary.Len());
-    Assert(ws.DecodeFrame("880503e8e4b8ad").Ok);
-    Assert(!ws.DecodeFrame("880203f7").Ok);
-    Assert(ws.DecodeFrame("88020bb8").Ok);
+    AssertEq(Ws.DecodeFrame(binary + "8900").Consumed, binary.Len());
+    Assert(Ws.DecodeFrame("880503e8e4b8ad").Ok);
+    Assert(!Ws.DecodeFrame("880203f7").Ok);
+    Assert(Ws.DecodeFrame("88020bb8").Ok);
 }
 @Test
 fn FragmentErrorsPoisonState() {
-    var d = ws.NewMessageDecoder(false, 16);
-    Assert(ws.DecodeMessagePart(d,"010161").Ok);
-    Assert(!ws.DecodeMessagePart(d,"8200").Ok);
-    Assert(!ws.DecodeMessagePart(d,"8000").Ok);
-    var d2 = ws.NewMessageDecoder(false, 16);
-    Assert(ws.DecodeMessagePart(d2,"0101e4").Ok);
-    Assert(!ws.DecodeMessagePart(d2,"8001ff").Ok);
-    var d3 = ws.NewMessageDecoder(false, 0);
-    Assert(ws.DecodeMessagePart(d3,"8901ff").Ok);
-    Assert(!ws.DecodeMessagePart(d3,"820101").Ok);
+    var d = Ws.NewMessageDecoder(false, 16);
+    Assert(Ws.DecodeMessagePart(d,"010161").Ok);
+    Assert(!Ws.DecodeMessagePart(d,"8200").Ok);
+    Assert(!Ws.DecodeMessagePart(d,"8000").Ok);
+    var d2 = Ws.NewMessageDecoder(false, 16);
+    Assert(Ws.DecodeMessagePart(d2,"0101e4").Ok);
+    Assert(!Ws.DecodeMessagePart(d2,"8001ff").Ok);
+    var d3 = Ws.NewMessageDecoder(false, 0);
+    Assert(Ws.DecodeMessagePart(d3,"8901ff").Ok);
+    Assert(!Ws.DecodeMessagePart(d3,"820101").Ok);
 }
