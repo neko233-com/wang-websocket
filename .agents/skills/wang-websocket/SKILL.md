@@ -35,3 +35,5 @@ Use the exact package API, not a guessed standard-library equivalent.
 - If the checked compiler or dependency rejects older syntax, migrate intentionally with tests; never disable ownership to hide a diagnostic. Do not claim TLS, live service, platform or production acceptance beyond actual evidence.
 
 - Exact current strict retirement compiler19f2689, CWANG=0 ownership clean and VM 12/12 local synthetic actual; historical native/live receipts remain separately scoped.
+
+- Message decoder terminal storage (source commit `010a03f016ed72e600c30ff8eaf3965d4fc39bd2`): the first protocol error or delivered Close drops the receiver-owned reassembly buffer reference; repeated terminal calls still report `decoder_failed`, and ordinary completed messages retain reusable capacity. This is not an immediate allocator/RSS reclamation guarantee. Exact Wang 1.1.0 stock `CWANG=0` Linux x64, complete Lib and new test strict ownership checks passed; both selected `tests/MessageDecoderRetirement.test.wang` cases passed Source and Native (2/2 each). No actual sockets, old suite, WBC, TLS, external services or additional platforms were run for this stage.
