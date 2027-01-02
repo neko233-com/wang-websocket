@@ -1,0 +1,33 @@
+import "../src/Lib.wang" as Ws;
+
+@Test
+fn TerminalClosePreservesControlAndRetiresDecoder() {
+    var decoder = Ws.NewMessageDecoder(false, 4);
+    var part = Ws.DecodeMessagePart(decoder, Ws.EncodeFragment(false, 1, "e4", false, ""));
+    Assert(part.Ok); Assert(!part.Complete); AssertEq(part.Opcode, 1);
+    var ping = Ws.DecodeMessagePart(decoder, Ws.PingFrame("61"));
+    Assert(ping.Ok); Assert(ping.Complete); AssertEq(ping.Opcode, 9); AssertEq(ping.PayloadHex, "61");
+    var message = Ws.DecodeMessagePart(decoder, Ws.EncodeFragment(true, 0, "b8ad", false, ""));
+    Assert(message.Ok); Assert(message.Complete); AssertEq(message.Opcode, 1); AssertEq(message.PayloadHex, "e4b8ad");
+    var pending = Ws.DecodeMessagePart(decoder, Ws.EncodeFragment(false, 2, "6162", false, ""));
+    Assert(pending.Ok); Assert(!pending.Complete);
+    var close = Ws.DecodeMessagePart(decoder, Ws.CloseFrame());
+    Assert(close.Ok); Assert(close.Complete); AssertEq(close.Opcode, 8); AssertEq(close.PayloadHex, "");
+    var later = Ws.DecodeMessagePart(decoder, Ws.PingFrame(""));
+    Assert(!later.Ok); Assert(!later.Complete); AssertEq(later.Error, "decoder_failed"); AssertEq(later.PayloadHex, "");
+    var again = Ws.DecodeMessagePart(decoder, Ws.EncodeFrame(2, "61", false, ""));
+    Assert(!again.Ok); AssertEq(again.Error, "decoder_failed");
+}
+
+@Test
+fn TerminalSequenceErrorPreservesOriginalAndLaterErrors() {
+    var decoder = Ws.NewMessageDecoder(false, 2);
+    Assert(Ws.DecodeMessagePart(decoder, Ws.EncodeFragment(false, 2, "61", false, "")).Ok);
+    var refused = Ws.DecodeMessagePart(decoder, Ws.EncodeFrame(2, "62", false, ""));
+    Assert(!refused.Ok); Assert(!refused.Complete); AssertEq(refused.Error, "interleaved_data_frame"); AssertEq(refused.PayloadHex, "");
+    var later = Ws.DecodeMessagePart(decoder, Ws.CloseFrame());
+    Assert(!later.Ok); AssertEq(later.Error, "decoder_failed");
+    var invalid = Ws.NewMessageDecoder(false, -1);
+    var invalidPart = Ws.DecodeMessagePart(invalid, Ws.PingFrame(""));
+    Assert(!invalidPart.Ok); AssertEq(invalidPart.Error, "decoder_failed");
+}

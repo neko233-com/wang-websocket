@@ -326,9 +326,15 @@ pub class MessageDecoder {
     Opcode: int64;
     Failed: bool;
 
-    fn PartError(code: string) -> MessagePart {
-        self.Failed = true;
+    fn Retire() -> void {
+        if (!self.Failed) {
+            self.Buffer = Bytes.New(0);
+            self.Failed = true;
+        }
         self.Used = 0; self.Opcode = 0;
+    }
+    fn PartError(code: string) -> MessagePart {
+        self.Retire();
         return new MessagePart { Ok: false, Complete: false, Opcode: 0, PayloadHex: "", Error: code };
     }
     fn Part(hex: string) -> MessagePart {
@@ -340,7 +346,7 @@ pub class MessageDecoder {
         if (!frame.Ok) { return self.PartError(frame.Error); }
         if (frame.Consumed != hex.Len()) { return self.PartError("trailing_frame_data"); }
         if (frame.Opcode >= 8) {
-            if (frame.Opcode == 8) { self.Failed = true; self.Used = 0; self.Opcode = 0; }
+            if (frame.Opcode == 8) { self.Retire(); }
             return new MessagePart { Ok: true, Complete: true, Opcode: frame.Opcode, PayloadHex: frame.PayloadHex, Error: "" };
         }
         if (frame.Opcode == 0 && self.Opcode == 0) { return self.PartError("unexpected_continuation"); }
